@@ -77,6 +77,9 @@ def tasks_for(d: date) -> list[dict]:
         add("weekly", ["18:30"], ["scripts/weekly.py", "--notify", "on"], catch=120)
     if w <= 5:
         add("today", ["07:30"], ["scripts/today.py", "--notify", "on"], catch=60)
+    if weekday:
+        # 朝のテーマ別「寄り付きの目安」（前夜の米国株・ドル円・CME日経先物から推定。休場日は送らない）
+        add("morning_theme", ["07:45"], ["scripts/morning_theme.py", "--notify", "on"], catch=45)
     if w in (0, 2, 3, 4):
         add("closing", ["21:30"], ["scripts/closing.py", "--notify", "on"], catch=25)
     if w == 1:

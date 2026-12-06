@@ -1,0 +1,37 @@
+name: 朝のテーマ目安
+
+on:
+  # 定時実行は常駐スケジューラー（scheduler.yml・平日7:45）。手動実行用
+  workflow_dispatch:
+    inputs:
+      notify:
+        description: "Discord通知"
+        type: choice
+        options: ["off", "on"]
+        default: "off"
+      test:
+        description: "テスト送信（休場日でも次の営業日分を今すぐ送る）"
+        type: boolean
+        default: false
+
+jobs:
+  morning_theme:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            scripts
+            data
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: レポート
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          DISCORD_WEBHOOK_MARKET: ${{ secrets.DISCORD_WEBHOOK_MARKET }}
+          TZ: Asia/Tokyo
+        run: python scripts/morning_theme.py --notify ${{ inputs.notify || 'on' }} ${{ inputs.test && '--test' || '' }}
