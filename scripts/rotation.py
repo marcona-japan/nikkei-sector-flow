@@ -164,9 +164,19 @@ def main() -> None:
     emb, content = message(df, a.by)
     if a.test:
         emb["title"] = "【テスト】" + emb["title"]
-    print(json.dumps(emb, ensure_ascii=False, indent=1))
+    embeds = [emb]
+    if a.by == "theme":
+        try:  # 日経225の地図（方向・押し安値/戻り高値・指数の中身）を同じメッセージに付ける
+            import nikkei_map
+            m = nikkei_map.embed()
+            if a.test:
+                m["title"] = "【テスト】" + m["title"]
+            embeds.append(m)
+        except Exception as e:  # noqa: BLE001
+            print("日経225の地図の作成に失敗:", e)
+    print(json.dumps(embeds, ensure_ascii=False, indent=1))
     if a.notify == "on":
-        notify.send([emb], "ローテーション", "market", content=content)
+        notify.send(embeds, "ローテーション", "market", content=content)
 
 
 if __name__ == "__main__":
