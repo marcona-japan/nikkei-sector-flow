@@ -1,9 +1,10 @@
-"""業種ローテーション（日経225 × 東証33業種）の日次レポート。
+"""テーマ／業種ローテーションの日次レポート（既定はテーマ別、--by sector で日経225×東証33業種）。
 
 ローテーションマップ（bakantoku-theme-rotation-map）と同じ考え方で、引け後に Discord へ送る。
-- 5日相対: 直近5営業日の業種リターン（売買代金加重）− 市場（225銘柄の単純平均）。マップの縦軸に相当
+- テーマの銘柄リストは data/themes.json（自前で作成・編集可）
+- 5日相対: 直近5営業日のグループリターン（売買代金加重）− 市場（日経225銘柄の単純平均）。マップの縦軸に相当
 - 商いの勢い: 当日の売買代金シェア ÷ 直前5営業日の平均シェア。マップの横軸に相当
-- トレンド: 相対強さ線（業種÷市場）の SMA5 と SMA25 の位置関係・当日のクロス
+- トレンド: 相対強さ線（グループ÷市場）の SMA5 と SMA25 の位置関係・当日のクロス
 
 ※ 2021〜2026年の検証では、どの指標も5〜20営業日先の順位を当てる力はほぼなかった。
    「次に来る業種」ではなく「いま資金がどこにあるか」の現状報告として使う。
@@ -24,32 +25,42 @@ import notify  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 CSV = ROOT / "data" / "constituents.csv"
+THEMES = ROOT / "data" / "themes.json"
 JST = timezone(timedelta(hours=9))
 SURGE = 1.3  # 商い急増とみなす倍率
-MIN_STOCKS = 2  # これ未満の業種は1銘柄の動きになるため対象外
+MIN_STOCKS = 2  # これ未満のグループは1銘柄の動きになるため対象外
 
 
-def load() -> tuple[pd.DataFrame, pd.DataFrame, dict[str, list[str]]]:
+def load(by: str) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, list[str]], list[str]]:
+    """株価・出来高と、グループ（テーマ or 業種）→銘柄の対応、市場平均に使う日経225銘柄を返す"""
     import yfinance as yf
 
     c = pd.read_csv(CSV, dtype=str)
-    tick = {r.code + ".T": r.sector for r in c.itertuples()}
-    d = yf.download(list(tick), period="6mo", auto_adjust=True, progress=False, threads=True)
-    close, vol = d["Close"], d["Volume"]
-    close = close.dropna(how="all")
-    vol = vol.reindex_like(close)
-    groups: dict[str, list[str]] = {}
-    for t, s in tick.items():
-        if t in close.columns:
-            groups.setdefault(s, []).append(t)
+    market = [x + ".T" for x in c.code]
+    if by == "theme":
+        themes = json.loads(THEMES.read_text())["themes"]
+        raw = {name: [x + ".T" for x in codes] for name, codes in themes.items()}
+    else:
+        raw = {}
+        for r in c.itertuples():
+            raw.setdefault(r.sector, []).append(r.code + ".T")
+    tickers = sorted(set(market) | {t for v in raw.values() for t in v})
+    d = yf.download(tickers, period="6mo", auto_adjust=True, progress=False, threads=True)
+    close = d["Close"].dropna(how="all")
+    vol = d["Volume"].reindex_like(close)
+    have = {t for t in close.columns if close[t].notna().any()}
+    groups = {s: [t for t in v if t in have] for s, v in raw.items()}
+    missing = sorted({t for v in raw.values() for t in v} - have)
+    if missing:
+        print("データが取れなかった銘柄:", ", ".join(missing))
     groups = {s: v for s, v in groups.items() if len(v) >= MIN_STOCKS}
-    return close, vol, groups
+    return close, vol, groups, [t for t in market if t in have]
 
 
-def compute(close: pd.DataFrame, vol: pd.DataFrame, groups: dict[str, list[str]]) -> pd.DataFrame:
+def compute(close: pd.DataFrame, vol: pd.DataFrame, groups: dict[str, list[str]], market: list[str]) -> pd.DataFrame:
     ret = close.pct_change(fill_method=None).clip(-0.5, 0.5)
     tv = (close * vol).fillna(0)
-    mkt = ret.mean(axis=1)
+    mkt = ret[market].mean(axis=1)
 
     sec_ret = pd.DataFrame({s: ret[v].mean(axis=1) for s, v in groups.items()})
     sec_tv = pd.DataFrame({s: tv[v].sum(axis=1) for s, v in groups.items()})
@@ -59,7 +70,7 @@ def compute(close: pd.DataFrame, vol: pd.DataFrame, groups: dict[str, list[str]]
     # 5日相対（売買代金加重）
     r5 = (1 + ret.fillna(0)).rolling(5).apply(np.prod, raw=True) - 1
     tv5 = tv.rolling(5).sum()
-    m5 = r5.mean(axis=1)
+    m5 = r5[market].mean(axis=1)
     rel5 = pd.DataFrame({
         s: (r5[v] * tv5[v]).sum(axis=1) / tv5[v].sum(axis=1).replace(0, np.nan) for s, v in groups.items()
     }).sub(m5, axis=0) * 100
@@ -96,8 +107,9 @@ def line(s: str, r: pd.Series) -> str:
     return f"**{s}** `{r['rel5']:+.2f}pp` 順位{int(r['rank'])}({arrow(r)}) · 相対トレンド{trend}"
 
 
-def message(df: pd.DataFrame) -> tuple[dict, str]:
+def message(df: pd.DataFrame, by: str) -> tuple[dict, str]:
     t = df.attrs["date"]
+    unit = "テーマ" if by == "theme" else "業種"
     top, bot = df.head(3), df.tail(3).iloc[::-1]
     fields = [
         {"name": "🔺 5日相対 上位", "value": "\n".join(line(s, r) for s, r in top.iterrows()), "inline": False},
@@ -117,43 +129,44 @@ def message(df: pd.DataFrame) -> tuple[dict, str]:
         "value": (f"上抜け: {'、'.join(gc) or 'なし'}\n下抜け: {'、'.join(dc) or 'なし'}"),
         "inline": False,
     })
-    climb = df[(df["rank_5ago"] - df["rank"]) >= 8].sort_values("rel5", ascending=False).head(3)
+    climb = df[(df["rank_5ago"] - df["rank"]) >= max(4, len(df) // 4)].sort_values("rel5", ascending=False).head(3)
     if len(climb):
         fields.append({
-            "name": "📈 5日前から順位を大きく上げた業種",
+            "name": f"📈 5日前から順位を大きく上げた{unit}",
             "value": "\n".join(f"**{s}** {int(r['rank_5ago'])}位→{int(r['rank'])}位" for s, r in climb.iterrows()),
             "inline": False,
         })
     emb = {
-        "title": f"🧭 業種ローテーション {t:%m/%d}（日経225×33業種）",
+        "title": f"🧭 {unit}ローテーション {t:%m/%d}" + ("（自前テーマ）" if by == "theme" else "（日経225×33業種）"),
         "description": "マップの縦軸＝5日相対、横軸＝商いの勢い。**現状把握用**です（検証では先行予測力なし）。",
         "color": 0x176B87,
         "fields": fields,
-        "footer": {"text": f"対象{len(df)}業種（{MIN_STOCKS}銘柄以上）· 5日相対は売買代金加重−225銘柄平均"},
+        "footer": {"text": f"対象{len(df)}{unit}（{MIN_STOCKS}銘柄以上）· 5日相対は売買代金加重−日経225銘柄平均" + (" · 銘柄リストは data/themes.json" if by == "theme" else "")},
     }
-    content = (f"ローテーション {t:%m/%d}｜上位 {'・'.join(top.index)}｜下位 {'・'.join(bot.index)}")
+    content = (f"{unit}ローテーション {t:%m/%d}｜上位 {'・'.join(top.index)}｜下位 {'・'.join(bot.index)}")
     return emb, content
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--notify", choices=["on", "off"], default="on")
+    ap.add_argument("--by", choices=["theme", "sector"], default="theme", help="テーマ別（既定）か日経225×33業種か")
     ap.add_argument("--test", action="store_true", help="日付の確認をせず今すぐ送る（タイトルに【テスト】）")
     a = ap.parse_args()
 
     now = datetime.now(JST)
-    close, vol, groups = load()
-    df = compute(close, vol, groups)
+    close, vol, groups, market = load(a.by)
+    df = compute(close, vol, groups, market)
     last = df.attrs["date"].date()
     if last != now.date() and not a.test:
         print(f"本日({now.date()})のデータがないため送信しません（休場日の可能性・最新{last}）")
         return
-    emb, content = message(df)
+    emb, content = message(df, a.by)
     if a.test:
         emb["title"] = "【テスト】" + emb["title"]
     print(json.dumps(emb, ensure_ascii=False, indent=1))
     if a.notify == "on":
-        notify.send([emb], "業種ローテーション", "market", content=content)
+        notify.send([emb], "ローテーション", "market", content=content)
 
 
 if __name__ == "__main__":

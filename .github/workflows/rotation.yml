@@ -1,4 +1,4 @@
-name: 業種ローテーション
+name: テーマローテーション
 
 on:
   # 定時実行は常駐スケジューラー（scheduler.yml・平日16:50）。手動実行用
@@ -9,6 +9,11 @@ on:
         type: choice
         options: ["off", "on"]
         default: "off"
+      by:
+        description: "まとめ方"
+        type: choice
+        options: ["theme", "sector"]
+        default: "theme"
       test:
         description: "テスト送信（日付確認なしで今すぐ送る）"
         type: boolean
@@ -34,4 +39,4 @@ jobs:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           DISCORD_WEBHOOK_MARKET: ${{ secrets.DISCORD_WEBHOOK_MARKET }}
           TZ: Asia/Tokyo
-        run: python scripts/rotation.py --notify ${{ inputs.notify || 'on' }} ${{ inputs.test && '--test' || '' }}
+        run: python scripts/rotation.py --notify ${{ inputs.notify || 'on' }} --by ${{ inputs.by || 'theme' }} ${{ inputs.test && '--test' || '' }}
