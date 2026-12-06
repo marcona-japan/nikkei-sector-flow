@@ -26,6 +26,9 @@ ROOT = Path(__file__).resolve().parent.parent
 JST = timezone(timedelta(hours=9))
 CSV = ROOT / "data" / "constituents.csv"
 THEMES = ROOT / "data" / "themes.json"
+LOG = ROOT / "data" / "morning_theme"  # 日ごとの予想と答え合わせ（morning_check.py が実績を追記）
+RECENT = 20  # 信頼度に使う直近の答え合わせ日数
+MIN_RECORD = 10  # これ未満なら過去2年の当てはまりで代用
 US = {"^SOX": "SOX", "^GSPC": "S&P500", "IGV": "ソフト株", "COPX": "銅鉱山", "XLV": "ヘルスケア", "JPY=X": "ドル円"}
 WD = "月火水木金土日"
 
@@ -94,7 +97,30 @@ def build(today: date):
     return df, raw
 
 
-def mark(r2: float) -> str:
+def record() -> dict[str, tuple[int, int]]:
+    """直近 RECENT 日の答え合わせから、テーマごとの（方向的中数, 日数）"""
+    out: dict[str, list[int]] = {}
+    files = sorted(LOG.glob("*.json"))[::-1]
+    n = 0
+    for f in files:
+        j = json.loads(f.read_text())
+        if "hit" not in j:
+            continue
+        for k, h in j["hit"].items():
+            out.setdefault(k, [0, 0])
+            out[k][0] += int(h)
+            out[k][1] += 1
+        n += 1
+        if n >= RECENT:
+            break
+    return {k: (v[0], v[1]) for k, v in out.items()}
+
+
+def mark(r2: float, rec: tuple[int, int] | None = None) -> str:
+    if rec and rec[1] >= MIN_RECORD:
+        rate = rec[0] / rec[1]
+        m = "◎" if rate >= 0.75 else ("○" if rate >= 0.6 else "△")
+        return f"{m}（直近{rec[1]}日 {rate:.0%}）"
     return "◎" if r2 >= 0.6 else ("○" if r2 >= 0.4 else "△")
 
 
@@ -107,12 +133,13 @@ def after(f: float, pred: float) -> str:
 
 
 def message(df: pd.DataFrame, raw: dict, today: date) -> tuple[dict, str]:
+    rec = record()
     mkt = df.loc["市場"]
     th = df.drop(index="市場").sort_values("rel", ascending=False)
 
     def ln(k, r):
         tail = after(r["fade"], r["pred"])
-        return (f"**{k}** 寄り`{r['pred']:+.1f}%`（市場比{r['rel']:+.1f}） 信頼度{mark(r['r2'])}"
+        return (f"**{k}** 寄り`{r['pred']:+.1f}%`（市場比{r['rel']:+.1f}） 信頼度{mark(r['r2'], rec.get(k))}"
                 + (f" · {tail}" if tail else ""))
 
     us = raw["SOX等"]
@@ -124,7 +151,7 @@ def message(df: pd.DataFrame, raw: dict, today: date) -> tuple[dict, str]:
         {"name": "🔼 高く始まりそう（市場比）", "value": "\n".join(ln(k, r) for k, r in th.head(5).iterrows()), "inline": False},
         {"name": "🔽 安く始まりそう（市場比）", "value": "\n".join(ln(k, r) for k, r in th.tail(5).iloc[::-1].iterrows()), "inline": False},
         {"name": "⚠️ 使い方", "value": "寄り付きの値段の目安です。前夜の材料は寄りの値段にほぼ織り込まれるため、"
-                                       "寄りで飛びつき買いしない判断材料に。信頼度は過去2年の当てはまり（◎高 ○中 △低）。", "inline": False},
+                                       "寄りで飛びつき買いしない判断材料に。日経先物の日中（朝→大引け）の方向は、前夜の材料からは予測できない（2021〜2026年の検証で相関ほぼ0）。信頼度は直近の答え合わせの的中率（10日分たまるまでは過去2年の当てはまり）。◎高 ○中 △低。", "inline": False},
     ]
     emb = {
         "title": f"🌅 朝のテーマ目安 {today:%m/%d}（{WD[today.weekday()]}）— 市場全体の寄り {mkt['pred']:+.1f}%",
@@ -156,6 +183,12 @@ def main() -> None:
             today += timedelta(days=1)
     df, raw = build(today)
     emb, content = message(df, raw, today)
+    if not a.test:
+        LOG.mkdir(parents=True, exist_ok=True)
+        (LOG / f"{today}.json").write_text(json.dumps({
+            "date": today.isoformat(),
+            "pred": {k: round(float(v), 3) for k, v in df["pred"].items()},
+        }, ensure_ascii=False, indent=1))
     if a.test:
         emb["title"] = "【テスト】" + emb["title"]
     print(json.dumps(emb, ensure_ascii=False, indent=1))
