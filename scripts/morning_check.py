@@ -111,7 +111,7 @@ def main() -> None:
     }
     print(json.dumps(emb, ensure_ascii=False, indent=1))
     if a.notify == "on":
-        notify.send([emb], "寄り付きの答え合わせ", "market",
+        notify.send([emb], "寄り付きの答え合わせ", "n225,market",
                     content=f"答え合わせ {today:%m/%d}｜{n_hit}/{len(themes)}テーマ的中｜市場 予想{pred['市場']:+.1f}%→実際{act['市場']:+.1f}%")
 
 

@@ -90,7 +90,7 @@ def main() -> None:
             emb["title"] = "【テスト】" + emb["title"]
         print(json.dumps(emb, ensure_ascii=False))
         if a.notify == "on":
-            notify.send([emb], "決済リマインド", "market")
+            notify.send([emb], "決済リマインド", "fx,market")
 
 
 if __name__ == "__main__":

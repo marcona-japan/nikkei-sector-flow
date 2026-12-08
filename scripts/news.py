@@ -101,7 +101,7 @@ def main() -> None:
            "footer": {"text": "Googleニュースの見出し（10分おきに確認）。記事の配信時刻は媒体の表示によります。"}}
     print(json.dumps(emb, ensure_ascii=False)[:1500])
     if a.notify == "on":
-        notify.send([emb], "要人発言", "market")
+        notify.send([emb], "要人発言", "news,market")
 
 
 if __name__ == "__main__":

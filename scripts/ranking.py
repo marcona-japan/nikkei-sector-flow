@@ -378,7 +378,7 @@ def main() -> None:
              "color": 0x0B0B0B, "fields": fields,
              "footer": {"text": LEGEND + "\nYahoo!ファイナンス ランキング（全市場）より"}}
     if a.notify == "on":
-        notify.send([embed], "マーケット速報", "ranking")
+        notify.send([embed], "マーケット速報", "n225,ranking")
 
 
 if __name__ == "__main__":
