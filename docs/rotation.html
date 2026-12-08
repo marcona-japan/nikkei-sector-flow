@@ -146,10 +146,12 @@ function renderMap(G){
   svg.setAttribute('viewBox', `0 0 ${W} ${H}`); svg.setAttribute('height', H);
   const lx = s => Math.log2(Math.max(0.2, s ?? 1));
   const pts = G.flatMap(g => g.trail.filter(t => t[1] != null && t[2] != null));
-  const ymax = Math.max(2, ...pts.map(t => Math.abs(t[1]))) * 1.08;
-  const xmax = Math.min(2.2, Math.max(0.8, ...pts.map(t => Math.abs(lx(t[2]))))) * 1.08;
+  // 範囲は今日の点に合わせる（軌跡のはみ出しは端で止める）
+  const ys = G.map(g => g.rel5).filter(v => v != null), span = Math.max(...ys, 0) - Math.min(...ys, 0);
+  const yhi = Math.max(1.5, ...ys) + span * 0.12, ylo = Math.min(-1.5, ...ys) - span * 0.12;
+  const xmax = Math.min(1.6, Math.max(0.6, ...G.filter(g => g.surge != null).map(g => Math.abs(lx(g.surge))))) * 1.15;
   const X = s => L + (Math.max(-xmax, Math.min(xmax, lx(s))) + xmax) / (2 * xmax) * (W - L - R);
-  const Y = v => T + (ymax - Math.max(-ymax, Math.min(ymax, v))) / (2 * ymax) * (H - T - Bm);
+  const Y = v => T + (yhi - Math.max(ylo, Math.min(yhi, v))) / (yhi - ylo) * (H - T - Bm);
   const x0 = X(1), y0 = Y(0);
   const el = (tag, a, txt) => { const e = document.createElementNS(NS, tag); for (const k in a) e.setAttribute(k, a[k]); if (txt != null) e.textContent = txt; svg.appendChild(e); return e; };
 
@@ -171,8 +173,8 @@ function renderMap(G){
   [0.5, 0.75, 1, sl, 2].filter(v => Math.abs(lx(v)) <= xmax).forEach(v =>
     el('text', {x: X(v), y: H - Bm + 15, 'text-anchor': 'middle', 'font-size': 11, fill: 'var(--text2)'}, '×' + v));
   el('text', {x: (L + W - R) / 2, y: H - 6, 'text-anchor': 'middle', 'font-size': 11, fill: 'var(--muted)'}, '商いの勢い（売買代金シェア÷直前5日平均）→');
-  const step = ymax > 8 ? 4 : ymax > 4 ? 2 : 1;
-  for (let v = -Math.floor(ymax / step) * step; v <= ymax; v += step)
+  const step = yhi - ylo > 24 ? 4 : yhi - ylo > 10 ? 2 : 1;
+  for (let v = Math.ceil(ylo / step) * step; v <= yhi; v += step)
     el('text', {x: L - 6, y: Y(v) + 4, 'text-anchor': 'end', 'font-size': 11, fill: 'var(--text2)'}, (v > 0 ? '+' : '') + v);
   el('text', {x: 12, y: (T + H - Bm) / 2, 'text-anchor': 'middle', 'font-size': 11, fill: 'var(--muted)', transform: `rotate(-90 12 ${(T + H - Bm) / 2})`}, '← 弱い　5日相対(pp)　強い →');
 
