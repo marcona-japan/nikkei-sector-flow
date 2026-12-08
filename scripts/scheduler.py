@@ -72,7 +72,7 @@ def tasks_for(d: date) -> list[dict]:
         add("ranking", ["11:40", "15:40"], ["scripts/ranking.py", "--notify", "on"], catch=40)
         add("market", ["18:15"], ["scripts/market.py", "--notify", "on"], "sync", catch=90, writer=True)
         # テーマローテーション（5日相対・商い急増・相対強さのSMAクロス。銘柄リストは data/themes.json）
-        add("rotation", ["16:50"], ["scripts/rotation.py", "--notify", "on"], catch=60)
+        add("rotation", ["16:50"], ["scripts/rotation.py", "--notify", "on"], "sync", catch=60, writer=True)
     if w == 4:
         add("weekly", ["18:30"], ["scripts/weekly.py", "--notify", "on"], catch=120)
     if w <= 5:

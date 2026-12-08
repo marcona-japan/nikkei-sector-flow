@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>ローテーションマップ</title>
+<meta name="description" content="テーマ・業種の5日相対の強さと商いの勢いを散布図で表示">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-180.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="資金移動">
+<meta name="theme-color" content="#fcfcfb" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#1a1a19" media="(prefers-color-scheme: dark)">
+<style>
+:root{
+  color-scheme:light;
+  --bg:#f4f3ef; --surface:#fcfcfb; --line:#e4e2dc; --grid:#ecebe6;
+  --text:#0b0b0b; --text2:#52514e; --muted:#7a7873;
+  --in:#d03b3b; --out:#2a78d6; --mid:#f0efec; --accent:#0b0b0b;
+  --q1:rgba(208,59,59,.06); --q3:rgba(42,120,214,.06);
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    color-scheme:dark;
+    --bg:#121211; --surface:#1a1a19; --line:#2e2e2b; --grid:#262624;
+    --text:#ffffff; --text2:#c3c2b7; --muted:#95948b;
+    --in:#e66767; --out:#3987e5; --mid:#383835; --accent:#ffffff;
+    --q1:rgba(230,103,103,.09); --q3:rgba(57,135,229,.09);
+  }
+}
+:root[data-theme="dark"]{
+  color-scheme:dark;
+  --bg:#121211; --surface:#1a1a19; --line:#2e2e2b; --grid:#262624;
+  --text:#ffffff; --text2:#c3c2b7; --muted:#95948b;
+  --in:#e66767; --out:#3987e5; --mid:#383835; --accent:#ffffff;
+  --q1:rgba(230,103,103,.09); --q3:rgba(57,135,229,.09);
+}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{background:var(--bg);color:var(--text);
+  font:15px/1.5 -apple-system,BlinkMacSystemFont,"Hiragino Sans","Noto Sans JP","Yu Gothic UI",sans-serif;
+  -webkit-text-size-adjust:100%;padding:env(safe-area-inset-top) 0 calc(24px + env(safe-area-inset-bottom))}
+.wrap{max-width:720px;margin:0 auto;padding:0 16px}
+nav{display:flex;gap:6px;padding-top:12px;overflow-x:auto;scrollbar-width:none}
+nav a{flex:0 0 auto;font-size:12.5px;color:var(--text2);text-decoration:none;padding:5px 10px;border:1px solid var(--line);border-radius:99px;background:var(--surface)}
+nav a[aria-current]{background:var(--accent);color:var(--surface);border-color:var(--accent)}
+header{padding:10px 0 4px}
+h1{font-size:19px;margin:0;letter-spacing:.02em}
+.sub{color:var(--text2);font-size:12.5px}
+button{font:inherit;color:var(--text);background:var(--surface);border:1px solid var(--line);border-radius:8px}
+.seg{display:flex;gap:6px;margin:8px 0 0}
+.seg button{padding:6px 12px;font-size:12.5px;color:var(--text2)}
+.seg button[aria-pressed="true"]{background:var(--accent);color:var(--surface);border-color:var(--accent)}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:14px;margin:12px 0}
+.card h2{font-size:15px;margin:0 0 2px}
+.card .desc{color:var(--muted);font-size:12px;margin:0 0 8px}
+#map{display:block;width:100%;height:auto;touch-action:manipulation}
+#map .pt{cursor:pointer}
+.legend{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:11.5px;color:var(--text2);margin-top:6px}
+.legend i{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:4px;vertical-align:-1px}
+.tbl{width:100%;border-collapse:collapse;font-size:12.5px;font-variant-numeric:tabular-nums}
+.tbl th{font-size:11px;font-weight:500;color:var(--text2);text-align:right;padding:4px 4px;border-bottom:1px solid var(--line);white-space:nowrap}
+.tbl td{padding:6px 4px;border-bottom:1px solid var(--grid);text-align:right;white-space:nowrap}
+.tbl th:first-child,.tbl td:first-child{text-align:left}
+.tbl th:nth-child(2),.tbl td:nth-child(2){text-align:left;white-space:normal}
+.tbl tr{cursor:pointer}
+.tbl tr.sel td{background:var(--mid)}
+.pos{color:var(--in)} .neg{color:var(--out)}
+.mv{font-size:11px;color:var(--muted)}
+.tag{display:inline-block;font-size:10.5px;padding:0 6px;border-radius:99px;border:1px solid var(--line);color:var(--text2);margin-left:4px}
+#detail{position:sticky;bottom:calc(8px + env(safe-area-inset-bottom));z-index:5}
+#detail .card{box-shadow:0 6px 24px rgba(0,0,0,.18);margin:0;max-height:60vh;overflow:auto}
+#detail .top{display:flex;justify-content:space-between;align-items:baseline;gap:8px}
+#detail .x{border:0;background:none;color:var(--text2);font-size:20px;line-height:1;padding:0 4px}
+.stocks{margin:8px 0 0;padding:0;list-style:none;font-size:12.5px}
+.stocks li{display:grid;grid-template-columns:1fr auto auto auto;gap:10px;border-top:1px solid var(--grid);padding:5px 0;font-variant-numeric:tabular-nums}
+.stocks li.h{color:var(--text2);font-size:11px;border-top:0;padding-bottom:2px}
+.stocks li span:not(:first-child){text-align:right;min-width:52px}
+.trail{font-size:11.5px;color:var(--text2);margin-top:6px;font-variant-numeric:tabular-nums}
+footer{color:var(--muted);font-size:11.5px;padding:8px 0 0}
+.err{color:var(--in);font-size:13px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <nav><a href="./">セクター資金移動</a><a href="rotation.html" aria-current="page">ローテーション</a><a href="tdnet.html">適時開示</a></nav>
+  <header>
+    <h1>ローテーションマップ</h1>
+    <div class="sub" id="sub">—</div>
+    <div class="seg" id="by"><button data-by="theme">テーマ</button><button data-by="sector">業種（日経225）</button></div>
+  </header>
+
+  <section class="card">
+    <h2>いま資金がどこにあるか</h2>
+    <p class="desc">縦＝5日相対の強さ（日経225平均との差）、横＝商いの勢い（売買代金シェアが直前5日平均の何倍か）。線はここ6営業日の動きで、丸が今日。点をタップで中身。</p>
+    <svg id="map" role="img" aria-label="ローテーションマップ"></svg>
+    <div class="legend">
+      <span><i style="background:var(--in)"></i>5日相対プラス</span>
+      <span><i style="background:var(--out)"></i>5日相対マイナス</span>
+      <span><i style="border:2px solid var(--text);width:11px;height:11px"></i>商い急増</span>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>順位</h2>
+    <p class="desc">5日相対の順位。矢印は前日からの順位変化。トレンドは相対強さのSMA5とSMA25の位置関係。</p>
+    <table class="tbl" id="tbl"></table>
+  </section>
+
+  <div id="detail" hidden></div>
+  <footer>引け後（平日16:50ごろ）に更新。過去の検証では、どの指標も数日〜数週間先の順位を当てる力はほぼありませんでした。「次に来るもの」の予想ではなく、現状把握用です。投資判断はご自身で。</footer>
+</div>
+
+<script>
+const $ = s => document.querySelector(s);
+const NS = 'http://www.w3.org/2000/svg';
+let DATA = null, BY = 'theme', SEL = null;
+try { const q = new URLSearchParams(location.search).get('by'); if (q === 'sector') BY = 'sector'; } catch(e){}
+
+const sgn = v => v == null ? '—' : (v > 0 ? '+' : '') + v.toFixed(2);
+const cls = v => v == null ? '' : v > 0 ? 'pos' : v < 0 ? 'neg' : '';
+
+async function init(){
+  try{
+    const r = await fetch('data/rotation.json', {cache:'no-store'});
+    if (!r.ok) throw new Error('rotation.json ' + r.status);
+    DATA = await r.json();
+  }catch(e){ $('#map').outerHTML = `<p class="err">データを読み込めませんでした（${e.message}）。平日の引け後に作られます。</p>`; return; }
+  document.querySelectorAll('#by button').forEach(b => b.onclick = () => { BY = b.dataset.by; SEL = null; $('#detail').hidden = true; render(); });
+  render();
+  let rw = innerWidth; addEventListener('resize', () => { if (Math.abs(innerWidth - rw) > 20){ rw = innerWidth; render(); } });
+}
+
+function render(){
+  document.querySelectorAll('#by button').forEach(b => b.setAttribute('aria-pressed', b.dataset.by === BY));
+  const B = DATA[BY], dt = new Date(B.date + 'T00:00:00+09:00');
+  $('#sub').textContent = `${dt.getMonth()+1}/${dt.getDate()}(${'日月火水木金土'[dt.getDay()]}) 引け時点 ・ ${B.groups.length}${BY==='theme'?'テーマ':'業種'} ・ 更新 ${DATA.updated.slice(5).replace('-','/')}`;
+  renderMap(B.groups); renderTable(B.groups);
+}
+
+// ---------- 散布図
+function renderMap(G){
+  const svg = $('#map'); svg.innerHTML = '';
+  const W = Math.max(300, Math.round(svg.getBoundingClientRect().width || 640)), H = Math.round(Math.min(560, Math.max(340, W * 0.95))), L = 36, R = 6, T = 8, Bm = 38;
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`); svg.setAttribute('height', H);
+  const lx = s => Math.log2(Math.max(0.2, s ?? 1));
+  const pts = G.flatMap(g => g.trail.filter(t => t[1] != null && t[2] != null));
+  const ymax = Math.max(2, ...pts.map(t => Math.abs(t[1]))) * 1.08;
+  const xmax = Math.min(2.2, Math.max(0.8, ...pts.map(t => Math.abs(lx(t[2]))))) * 1.08;
+  const X = s => L + (Math.max(-xmax, Math.min(xmax, lx(s))) + xmax) / (2 * xmax) * (W - L - R);
+  const Y = v => T + (ymax - Math.max(-ymax, Math.min(ymax, v))) / (2 * ymax) * (H - T - Bm);
+  const x0 = X(1), y0 = Y(0);
+  const el = (tag, a, txt) => { const e = document.createElementNS(NS, tag); for (const k in a) e.setAttribute(k, a[k]); if (txt != null) e.textContent = txt; svg.appendChild(e); return e; };
+
+  // 象限
+  el('rect', {x: x0, y: T, width: W - R - x0, height: y0 - T, fill: 'var(--q1)'});
+  el('rect', {x: L, y: y0, width: x0 - L, height: H - Bm - y0, fill: 'var(--q3)'});
+  const ql = (x, y, a, t1, t2) => { el('text', {x, y, 'text-anchor': a, 'font-size': 12, 'font-weight': 600, fill: 'var(--text2)'}, t1);
+    el('text', {x, y: y + 15, 'text-anchor': a, 'font-size': 11, fill: 'var(--muted)'}, t2); };
+  ql(W - R - 4, T + 14, 'end', '主役', '強い・商いも増加');
+  ql(L + 4, T + 14, 'start', '一服', '強いが商いは細る');
+  ql(W - R - 4, H - Bm - 22, 'end', '資金が入り始め?', '弱いが商いは増加');
+  ql(L + 4, H - Bm - 22, 'start', '閑散', '弱く商いも細る');
+
+  // 軸・目盛り
+  el('line', {x1: L, x2: W - R, y1: y0, y2: y0, stroke: 'var(--muted)', 'stroke-width': 1});
+  el('line', {x1: x0, x2: x0, y1: T, y2: H - Bm, stroke: 'var(--muted)', 'stroke-width': 1});
+  const sl = DATA.surge_line || 1.3;
+  if (lx(sl) < xmax) el('line', {x1: X(sl), x2: X(sl), y1: T, y2: H - Bm, stroke: 'var(--muted)', 'stroke-width': 1, 'stroke-dasharray': '3 4'});
+  [0.5, 0.75, 1, sl, 2].filter(v => Math.abs(lx(v)) <= xmax).forEach(v =>
+    el('text', {x: X(v), y: H - Bm + 15, 'text-anchor': 'middle', 'font-size': 11, fill: 'var(--text2)'}, '×' + v));
+  el('text', {x: (L + W - R) / 2, y: H - 6, 'text-anchor': 'middle', 'font-size': 11, fill: 'var(--muted)'}, '商いの勢い（売買代金シェア÷直前5日平均）→');
+  const step = ymax > 8 ? 4 : ymax > 4 ? 2 : 1;
+  for (let v = -Math.floor(ymax / step) * step; v <= ymax; v += step)
+    el('text', {x: L - 6, y: Y(v) + 4, 'text-anchor': 'end', 'font-size': 11, fill: 'var(--text2)'}, (v > 0 ? '+' : '') + v);
+  el('text', {x: 12, y: (T + H - Bm) / 2, 'text-anchor': 'middle', 'font-size': 11, fill: 'var(--muted)', transform: `rotate(-90 12 ${(T + H - Bm) / 2})`}, '← 弱い　5日相対(pp)　強い →');
+
+  // ラベルを付けるグループ（多いときは上位・下位・急増と選択中だけ）
+  const many = G.length > 18;
+  const ranked = [...G].sort((a, b) => (b.rel5 ?? -99) - (a.rel5 ?? -99));
+  const lab = new Set(many ? [...ranked.slice(0, 5), ...ranked.slice(-4), ...G.filter(g => (g.surge ?? 0) >= sl)].map(g => g.name) : G.map(g => g.name));
+  if (SEL) lab.add(SEL);
+
+  const order = [...G].sort((a, b) => (a.name === SEL) - (b.name === SEL));
+  const placed = [];
+  for (const g of order){
+    const tr = g.trail.filter(t => t[1] != null && t[2] != null);
+    if (!tr.length || g.rel5 == null) continue;
+    const dim = SEL && g.name !== SEL;
+    const col = g.rel5 >= 0 ? 'var(--in)' : 'var(--out)';
+    const grp = el('g', {class: 'pt', opacity: dim ? 0.25 : 1});
+    const add = (tag, a, txt) => { const e = el(tag, a, txt); grp.appendChild(e); return e; };
+    if (tr.length > 1 && (!many || lab.has(g.name))){
+      add('polyline', {points: tr.map(t => X(t[2]).toFixed(1) + ',' + Y(t[1]).toFixed(1)).join(' '), fill: 'none', stroke: col, 'stroke-width': g.name === SEL ? 2.2 : 1.4, 'stroke-opacity': .55, 'stroke-linejoin': 'round'});
+      tr.slice(0, -1).forEach((t, i) => add('circle', {cx: X(t[2]), cy: Y(t[1]), r: 1.6 + i * 0.3, fill: col, 'fill-opacity': .45}));
+    }
+    const cx = X(g.surge ?? 1), cy = Y(g.rel5), surge = (g.surge ?? 0) >= sl;
+    add('circle', {cx, cy, r: 7, fill: col, stroke: surge ? 'var(--text)' : 'var(--surface)', 'stroke-width': surge ? 2.2 : 1.5});
+    add('circle', {cx, cy, r: 18, fill: 'transparent'}); // タップしやすく
+    if (lab.has(g.name)){
+      let ly = cy - 11, anchor = cx > W - 80 ? 'end' : cx < L + 50 ? 'start' : 'middle';
+      for (let k = 0; k < 4 && placed.some(p => Math.abs(p.x - cx) < 70 && Math.abs(p.y - ly) < 13); k++) ly += (k % 2 ? -1 : 1) * 13 * (k + 1);
+      placed.push({x: cx, y: ly});
+      add('text', {x: cx, y: ly, 'text-anchor': anchor, 'font-size': 12, 'font-weight': g.name === SEL ? 700 : 500, fill: 'var(--text)', stroke: 'var(--surface)', 'stroke-width': 3, 'paint-order': 'stroke'}, g.name);
+    }
+    grp.addEventListener('click', () => openDetail(g.name));
+  }
+}
+
+// ---------- 順位表
+function renderTable(G){
+  let h = '<thead><tr><th>#</th><th>' + (BY === 'theme' ? 'テーマ' : '業種') + '</th><th>5日相対</th><th>勢い</th><th>当日</th><th>トレンド</th></tr></thead><tbody>';
+  for (const g of G){
+    const d = g.rank_prev == null ? 0 : g.rank_prev - g.rank;
+    const mv = d > 0 ? `↑${d}` : d < 0 ? `↓${-d}` : '→';
+    const tags = (g.cross === 1 ? '<span class="tag">上抜け</span>' : g.cross === -1 ? '<span class="tag">下抜け</span>' : '') + ((g.surge ?? 0) >= (DATA.surge_line || 1.3) ? '<span class="tag">商い急増</span>' : '');
+    h += `<tr data-n="${g.name}" class="${g.name === SEL ? 'sel' : ''}"><td>${g.rank ?? '—'} <span class="mv">${mv}</span></td><td>${g.name}${tags}</td>
+      <td class="${cls(g.rel5)}">${sgn(g.rel5)}</td><td>×${g.surge == null ? '—' : g.surge.toFixed(2)}</td>
+      <td class="${cls(g.ret1)}">${g.ret1 == null ? '—' : sgn(g.ret1) + '%'}</td><td>${g.up ? '<span class="pos">上向き</span>' : '<span class="neg">下向き</span>'}</td></tr>`;
+  }
+  $('#tbl').innerHTML = h + '</tbody>';
+  $('#tbl').querySelectorAll('tbody tr').forEach(tr => tr.onclick = () => openDetail(tr.dataset.n));
+}
+
+// ---------- 詳細
+function openDetail(name){
+  SEL = name; render();
+  const g = DATA[BY].groups.find(x => x.name === name); if (!g) return;
+  const tr = g.trail.filter(t => t[1] != null).map(t => `${t[0]} ${sgn(t[1])}`).join(' → ');
+  const fmtP = v => v == null ? '—' : `<span class="${cls(v)}">${sgn(v)}%</span>`;
+  $('#detail').innerHTML = `<div class="card">
+    <div class="top"><div><b>${g.name}</b> <span class="sub">${g.n}銘柄 ・ ${g.rank}位 ・ 売買代金 ${Math.round(g.turn).toLocaleString()}億円（シェア${g.share?.toFixed(1) ?? '—'}%）</span></div>
+    <button class="x" aria-label="閉じる">×</button></div>
+    <div class="trail">5日相対の推移: ${tr}</div>
+    <ul class="stocks"><li class="h"><span>銘柄</span><span>5日</span><span>当日</span><span>代金</span></li>
+    ${g.members.map(m => `<li><span>${m[1]} <span class="sub">${m[0]}</span></span><span>${fmtP(m[2])}</span><span>${fmtP(m[3])}</span><span>${m[4].toLocaleString()}億</span></li>`).join('')}</ul>
+  </div>`;
+  $('#detail').hidden = false;
+  $('#detail .x').onclick = () => { $('#detail').hidden = true; SEL = null; render(); };
+}
+
+init();
+</script>
+</body>
+</html>
