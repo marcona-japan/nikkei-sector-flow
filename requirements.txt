@@ -9,3 +9,4 @@ xlrd>=2.0
 openpyxl
 jpholiday
 pdfplumber
+scikit-learn
