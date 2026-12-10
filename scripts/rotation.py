@@ -31,20 +31,25 @@ SURGE = 1.3  # 商い急増とみなす倍率
 MIN_STOCKS = 2  # これ未満のグループは1銘柄の動きになるため対象外
 
 
-def load(by: str) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, list[str]], list[str]]:
+def group_map(by: str, c: pd.DataFrame) -> dict[str, list[str]]:
+    if by == "theme":
+        themes = json.loads(THEMES.read_text())["themes"]
+        return {name: [x + ".T" for x in codes] for name, codes in themes.items()}
+    raw: dict[str, list[str]] = {}
+    for r in c.itertuples():
+        raw.setdefault(r.sector, []).append(r.code + ".T")
+    return raw
+
+
+def load(by: str, extra: list[str] | None = None) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, list[str]], list[str]]:
     """株価・出来高と、グループ（テーマ or 業種）→銘柄の対応、市場平均に使う日経225銘柄を返す"""
     import yfinance as yf
 
     c = pd.read_csv(CSV, dtype=str)
     market = [x + ".T" for x in c.code]
-    if by == "theme":
-        themes = json.loads(THEMES.read_text())["themes"]
-        raw = {name: [x + ".T" for x in codes] for name, codes in themes.items()}
-    else:
-        raw = {}
-        for r in c.itertuples():
-            raw.setdefault(r.sector, []).append(r.code + ".T")
-    tickers = sorted(set(market) | {t for v in raw.values() for t in v})
+    raw = group_map(by, c)
+    allg = {t for v in raw.values() for t in v} | set(extra or [])
+    tickers = sorted(set(market) | allg)
     d = yf.download(tickers, period="6mo", auto_adjust=True, progress=False, threads=True)
     close = d["Close"].dropna(how="all")
     vol = d["Volume"].reindex_like(close)
@@ -147,12 +152,107 @@ def message(df: pd.DataFrame, by: str) -> tuple[dict, str]:
     return emb, content
 
 
+# ---------------------------------------------------------------- ページ用データ（docs/data/rotation.json）
+PAGE_JSON = ROOT / "docs" / "data" / "rotation.json"
+TRAIL = 6  # 軌跡に使う営業日数（当日を含む）
+
+
+def stock_names() -> dict[str, str]:
+    names = {}
+    try:
+        c = pd.read_csv(CSV, dtype=str)
+        names.update(dict(zip(c.code, c.name)))
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import constituents
+        x = constituents.fetch_jpx_all()
+        names.update({str(k).strip().upper(): str(v).strip() for k, v in zip(x["コード"], x["銘柄名"])})
+    except Exception as e:  # noqa: BLE001
+        print("銘柄名の取得に失敗（コードのみ表示）:", e)
+    return names
+
+
+def page_block(close: pd.DataFrame, vol: pd.DataFrame, groups: dict[str, list[str]], market: list[str],
+               names: dict[str, str]) -> dict:
+    ret = close.pct_change(fill_method=None).clip(-0.5, 0.5)
+    tv = (close * vol).fillna(0)
+    sec_ret = pd.DataFrame({s: ret[v].mean(axis=1) for s, v in groups.items()})
+    sec_tv = pd.DataFrame({s: tv[v].sum(axis=1) for s, v in groups.items()})
+    mkt = ret[market].mean(axis=1)
+    rs = (1 + sec_ret.sub(mkt, axis=0).fillna(0)).cumprod()
+    share = sec_tv.div(sec_tv.sum(axis=1), axis=0)
+    r5 = (1 + ret.fillna(0)).rolling(5).apply(np.prod, raw=True) - 1
+    tv5 = tv.rolling(5).sum()
+    m5 = r5[market].mean(axis=1)
+    rel5 = pd.DataFrame({
+        s: (r5[v] * tv5[v]).sum(axis=1) / tv5[v].sum(axis=1).replace(0, np.nan) for s, v in groups.items()
+    }).sub(m5, axis=0) * 100
+    surge = share / share.shift(1).rolling(5).mean()
+    sma5, sma25 = rs.rolling(5).mean(), rs.rolling(25).mean()
+    up = sma5 > sma25
+    cross = up.astype(int).diff()
+    rank = rel5.rank(axis=1, ascending=False)
+    idx = rel5.index[-TRAIL:]
+    t = idx[-1]
+    r1 = ret.loc[t]
+    out = []
+    for s, v in groups.items():
+        mem = []
+        for tk in v:
+            code = tk[:-2]
+            a, b = r5.loc[t, tk], r1.get(tk)
+            mem.append([code, names.get(code, code),
+                        None if pd.isna(a) else round(float(a) * 100, 2),
+                        None if b is None or pd.isna(b) else round(float(b) * 100, 2),
+                        round(float(tv.loc[t, tk]) / 1e8, 1)])
+        mem.sort(key=lambda m: -(m[2] if m[2] is not None else -1e9))
+        fin = lambda x: None if pd.isna(x) else round(float(x), 3)  # noqa: E731
+        out.append({
+            "name": s, "n": len(v),
+            "rel5": fin(rel5.loc[t, s]), "surge": fin(surge.loc[t, s]),
+            "rank": int(rank.loc[t, s]) if pd.notna(rank.loc[t, s]) else None,
+            "rank_prev": int(rank.iloc[-2][s]) if pd.notna(rank.iloc[-2][s]) else None,
+            "turn": round(float(sec_tv.loc[t, s]) / 1e8, 1),
+            "share": fin(share.loc[t, s] * 100),
+            "ret1": fin(sec_ret.loc[t, s] * 100),
+            "up": bool(up.loc[t, s]), "cross": int(cross.loc[t, s]) if pd.notna(cross.loc[t, s]) else 0,
+            "trail": [[d.strftime("%m/%d"), fin(rel5.loc[d, s]), fin(surge.loc[d, s])] for d in idx],
+            "members": mem,
+        })
+    out.sort(key=lambda g: g["rank"] or 999)
+    return {"date": t.strftime("%Y-%m-%d"), "groups": out}
+
+
+def save_page() -> None:
+    """テーマ別・業種別の両方をページ用に保存（株価は1回だけ取得）"""
+    c = pd.read_csv(CSV, dtype=str)
+    close, vol, theme_groups, market = load("theme")
+    have = set(close.columns)
+    sec = {s: [t for t in v if t in have] for s, v in group_map("sector", c).items()}
+    sec = {s: v for s, v in sec.items() if len(v) >= MIN_STOCKS}
+    names = stock_names()
+    data = {
+        "updated": datetime.now(JST).strftime("%Y-%m-%d %H:%M"),
+        "surge_line": SURGE,
+        "theme": page_block(close, vol, theme_groups, market, names),
+        "sector": page_block(close, vol, sec, market, names),
+    }
+    PAGE_JSON.parent.mkdir(parents=True, exist_ok=True)
+    PAGE_JSON.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+    print(f"ページ用データを保存: {PAGE_JSON.relative_to(ROOT)}（{data['theme']['date']}）")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--notify", choices=["on", "off"], default="on")
     ap.add_argument("--by", choices=["theme", "sector"], default="theme", help="テーマ別（既定）か日経225×33業種か")
     ap.add_argument("--test", action="store_true", help="日付の確認をせず今すぐ送る（タイトルに【テスト】）")
+    ap.add_argument("--page-only", action="store_true", help="通知せずページ用データだけ作る")
     a = ap.parse_args()
+    if a.page_only:
+        save_page()
+        return
 
     now = datetime.now(JST)
     close, vol, groups, market = load(a.by)
@@ -177,6 +277,11 @@ def main() -> None:
     print(json.dumps(embeds, ensure_ascii=False, indent=1))
     if a.notify == "on":
         notify.send(embeds, "ローテーション", "n225,market", content=content)
+    if a.by == "theme":
+        try:
+            save_page()
+        except Exception as e:  # noqa: BLE001
+            print("ページ用データの保存に失敗:", e)
 
 
 if __name__ == "__main__":

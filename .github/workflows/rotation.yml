@@ -18,6 +18,13 @@ on:
         description: "テスト送信（日付確認なしで今すぐ送る）"
         type: boolean
         default: false
+      page_only:
+        description: "通知せずページ用データ（docs/data/rotation.json）だけ作る"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
 
 jobs:
   rotation:
@@ -26,9 +33,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          sparse-checkout: |
-            scripts
-            data
+          ref: main
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -42,4 +47,12 @@ jobs:
           DISCORD_WEBHOOK_NEWS: ${{ secrets.DISCORD_WEBHOOK_NEWS }}
           DISCORD_WEBHOOK_MARKET: ${{ secrets.DISCORD_WEBHOOK_MARKET }}
           TZ: Asia/Tokyo
-        run: python scripts/rotation.py --notify ${{ inputs.notify || 'on' }} --by ${{ inputs.by || 'theme' }} ${{ inputs.test && '--test' || '' }}
+        run: python scripts/rotation.py --notify ${{ inputs.notify || 'on' }} --by ${{ inputs.by || 'theme' }} ${{ inputs.test && '--test' || '' }} ${{ inputs.page_only && '--page-only' || '' }}
+      - name: ページ用データを保存
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/data/rotation.json 2>/dev/null || true
+          git diff --cached --quiet && exit 0
+          git commit -m "rotation: ページ用データ"
+          for i in 1 2 3; do git pull --rebase -q && git push -q && break; sleep 5; done
