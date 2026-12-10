@@ -86,7 +86,7 @@ def main() -> None:
         embed["title"] = f"【テスト】{t0:%m/%d} " + embed["title"]
         print(content)
         if a.notify == "on":
-            notify.send([embed], "指標リマインド", "market", content=content)
+            notify.send([embed], "指標リマインド", "fx,market", content=content)
         return
     test = bool(a.now)
     now = datetime.strptime(a.now, "%Y-%m-%d %H:%M").replace(tzinfo=JST) if test else datetime.now(JST)
@@ -110,7 +110,7 @@ def main() -> None:
         content, embed = message(t, groups[t])
         print(content)
         if a.notify == "on":
-            notify.send([embed], "指標リマインド", "market", content=content)
+            notify.send([embed], "指標リマインド", "fx,market", content=content)
 
 
 if __name__ == "__main__":

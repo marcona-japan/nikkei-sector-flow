@@ -307,7 +307,7 @@ def report_text(r: dict) -> str:
 
 
 def send_discord(r: dict) -> bool:
-    url = os.environ.get("DISCORD_WEBHOOK_URL")
+    url = os.environ.get("DISCORD_WEBHOOK_N225") or os.environ.get("DISCORD_WEBHOOK_URL")
     if not url:
         print("DISCORD_WEBHOOK_URL 未設定のため送信スキップ")
         return False
@@ -390,7 +390,7 @@ def slot_embeds(d: dict, k: int, n_sec: int = 1, n_stock: int = 5) -> list[dict]
 
 
 def send_embeds(embeds: list[dict]) -> bool:
-    url = os.environ.get("DISCORD_WEBHOOK_URL")
+    url = os.environ.get("DISCORD_WEBHOOK_N225") or os.environ.get("DISCORD_WEBHOOK_URL")
     if not url:
         print("DISCORD_WEBHOOK_URL 未設定のため送信スキップ")
         return False

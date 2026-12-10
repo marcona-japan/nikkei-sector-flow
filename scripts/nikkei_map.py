@@ -137,4 +137,4 @@ if __name__ == "__main__":
     if "--notify" in sys.argv:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         import notify
-        notify.send([e], "日経225の地図", "market")
+        notify.send([e], "日経225の地図", "n225,market")
