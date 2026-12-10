@@ -207,15 +207,23 @@ def compute(cons: pd.DataFrame, daily: pd.DataFrame, intra: pd.DataFrame,
         w = it[(it["min"] >= hm(st_)) & (it["min"] < hm(en_eff))]
         tot = float(w["value"].sum())
         state = "done" if now_min >= hm(en_) + DELAY_MIN and tot > 0 else ("partial" if tot > 0 else "pending")
-        sh, tp = {}, {}
+        sh, tp, px = {}, {}, {}
         if tot > 0:
+            # 枠の始値→終値（最初の枠だけは前日終値→終値。寄りのギャップも含める）
+            ws = w.sort_values("ts").groupby("code")
+            first = prev_close if st_ == "09:00" else ws["open"].first()
+            vals = ws["value"].sum()
+            for c, p1 in ws["close"].last().items():
+                p0 = first.get(c)
+                if p0 is not None and not pd.isna(p0) and p0 > 0 and not pd.isna(p1):
+                    px[c] = [round(float((p1 / p0 - 1) * 100), 3), round(float(vals[c]))]
             g = w.groupby(["sector", "code"])["value"].sum()
             for sec in sectors:
                 if sec in g.index.get_level_values(0):
                     gs = g[sec].sort_values(ascending=False)
                     sh[sec] = round(float(gs.sum()) / tot * 100, 3)
                     tp[sec] = [[c, name_of.get(c, c)] for c in gs.head(5).index]
-        slots.append({"label": f"{st_}–{en_}", "state": state, "total": round(tot), "shares": sh, "tops": tp})
+        slots.append({"label": f"{st_}–{en_}", "state": state, "total": round(tot), "shares": sh, "tops": tp, "px": px})
 
     # 銘柄ごとの現在値・前日差・前日比（場中速報用）
     stocks = {}
@@ -331,61 +339,103 @@ def send_discord(r: dict) -> bool:
     return True
 
 
-def slot_embeds(d: dict, k: int, n_sec: int = 1, n_stock: int = 5) -> list[dict]:
-    """30分枠kで売買代金シェアが増えた業種（流入）・減った業種（流出）の上位と、その主な銘柄の株価。
-    比較は直前の枠（最初の枠は20日平均）"""
-    sl = d["slots"][k]
-    prev = d["slots"][k - 1] if k else None
-    base = {s["name"]: s["base"] for s in d["sectors"]}
-    secs = set(sl["shares"]) | (set(prev["shares"]) if prev else set())
-    rows = []
-    for sec in secs:
-        cur = sl["shares"].get(sec, 0.0)
-        pv = prev["shares"].get(sec, 0.0) if prev else base.get(sec)
-        if pv is None:
-            continue
-        rows.append((cur - pv, cur, sec))
-    ups = [r for r in sorted(rows, key=lambda r: -r[0]) if r[0] > 0][:n_sec]
-    dns = [r for r in sorted(rows, key=lambda r: r[0]) if r[0] < 0][:n_sec]
-    stocks = d.get("stocks", {})
-    tops_prev = prev["tops"] if prev else {}
+def slot_baseline(day: str) -> tuple[dict, dict]:
+    """過去20営業日の同じ時間枠の平均: (枠→業種→シェア%, 枠→売買代金合計)。
+    寄り・引けは業種の偏りが毎日同じように変わるため、直前の枠ではなく同じ時刻どうしで比べる"""
+    files = sorted(f for f in OUT.glob("20??-??-??.json") if f.stem < day)[-BASE_DAYS:]
+    sh, tot = {}, {}
+    for f in files:
+        for x in json.loads(f.read_text()).get("slots", []):
+            if x["state"] != "done" or not x["total"]:
+                continue
+            tot.setdefault(x["label"], []).append(x["total"])
+            for sec, v in x["shares"].items():
+                sh.setdefault(x["label"], {}).setdefault(sec, []).append(v)
+    return ({lb: {sec: sum(v) / len(tot[lb]) for sec, v in m.items()} for lb, m in sh.items()},
+            {lb: sum(v) / len(v) for lb, v in tot.items()})
 
-    def stock_lines(sec, tops):
-        lines = []
-        for code, name in tops.get(sec, [])[:n_stock]:
-            st = stocks.get(code)
+
+MIN_MOVE = 0.2   # 枠内の騰落率がこれ未満の業種は「方向なし」（%）
+MIN_RATIO = 1.2  # 商い倍率（同時刻の20日平均シェア比）がこれ以上なら「商いが集まっている」
+MIN_SHARE = 20   # 大きい業種は倍率が出にくいので、シェアがこれ以上なら倍率を問わない（%）
+MIN_FLOOR = 1    # シェアがこれ未満の小さい業種は、資金の動きとしては出さない（%）
+
+
+def slot_flow(d: dict, k: int, sec_of: dict) -> dict:
+    """枠kの業種別の資金の向き。
+    ret=枠内の騰落率（売買代金加重）、net=値上がり銘柄の代金−値下がり銘柄の代金、ratio=商い倍率"""
+    sl = d["slots"][k]
+    base_sh, base_tot = slot_baseline(d["date"])
+    b = base_sh.get(sl["label"], {})
+    by = {}
+    for c, (r, v) in sl.get("px", {}).items():
+        if c in sec_of:
+            by.setdefault(sec_of[c], []).append((v, r, c))
+    rows = []
+    for sec, xs in by.items():
+        v = sum(x[0] for x in xs)
+        if not v:
+            continue
+        net = sum(x[0] * ((x[1] > 0) - (x[1] < 0)) for x in xs)
+        ret = sum(x[0] * x[1] for x in xs) / v
+        share = sl["shares"].get(sec, 0.0)
+        ratio = share / b[sec] if b.get(sec) else None
+        active = share >= MIN_SHARE or (share >= MIN_FLOOR and ratio is not None and ratio >= MIN_RATIO)
+        side = 1 if ret >= MIN_MOVE and net > 0 else -1 if ret <= -MIN_MOVE and net < 0 else 0
+        rows.append({"sec": sec, "value": v, "share": share, "ratio": ratio, "ret": ret, "net": net,
+                     "side": side if active else 0, "stocks": sorted(xs, reverse=True),
+                     "solo": max(x[0] for x in xs) / v})
+    rs = [r for r, _ in sl.get("px", {}).values()]
+    bt = base_tot.get(sl["label"])
+    return {"rows": rows, "up": sum(r > 0 for r in rs), "down": sum(r < 0 for r in rs),
+            "avg": sum(rs) / len(rs) if rs else 0.0, "total": sl["total"],
+            "tot_ratio": sl["total"] / bt if bt else None}
+
+
+def slot_embeds(d: dict, k: int, n_sec: int = 2, n_stock: int = 3) -> list[dict]:
+    """30分枠kで「買われている業種」「売られている業種」と主な銘柄。
+    売買代金だけでは買いか売りか分からないため、枠内の値動きで向きを決める"""
+    sl = d["slots"][k]
+    cons = constituents.load_universe(UNIVERSE)
+    f = slot_flow(d, k, dict(zip(cons["code"], cons["sector"])))
+    if not f["rows"]:
+        return []
+    stocks = d.get("stocks", {})
+
+    def field(r):
+        tag = f"・商い×{r['ratio']:.1f}" if r["ratio"] else ""
+        head = f"{r['sec']}　枠内{r['ret']:+.2f}%{tag}"
+        lines = [f"{yen(r['value'])}（シェア{r['share']:.1f}%）"
+                 + ("　⚠️ほぼ1銘柄の動き" if r["solo"] >= 0.6 else "")]
+        for v, ret, c in r["stocks"][:n_stock]:
+            st = stocks.get(c)
             if not st:
                 continue
-            _, px, chg, pct = st
-            mark = "🔴" if chg > 0 else "🔵" if chg < 0 else "⚪"
+            name, px, _, pct = st
+            mark = "🔴" if ret > 0 else "🔵" if ret < 0 else "⚪"
             pxs = f"{px:,.0f}" if px >= 100 else f"{px:,.1f}"
-            chs = f"{chg:+,.0f}" if abs(chg) >= 10 else f"{chg:+,.1f}"
-            word = "上げ" if chg > 0 else "下げ" if chg < 0 else "変わらず"
-            lines.append(f"{mark}{word} `{code}` {name[:10]} **{pxs}円**（{chs}円 / **{pct:+.2f}%**）")
-        return "\n".join(lines)[:1024] or "銘柄データなし"
+            lines.append(f"{mark} `{c}` {name[:8]} 枠内**{ret:+.2f}%**｜前日比{pct:+.2f}%｜{pxs}円")
+        return {"name": head, "value": "\n".join(lines)[:1024], "inline": False}
 
     dt = datetime.fromisoformat(d["date"])
     wd = "月火水木金土日"[dt.weekday()]
-    prev_label = prev["label"] if prev else "20日平均"
-    out = []
-    if ups:
-        out.append({"title": f"🟥 {LABEL} {sl['label']} 資金流入 1位　{dt.month}/{dt.day}({wd})",
-                    "description": f"{prev_label} → {sl['label']} で売買代金シェアが増えた業種と、その枠で売買代金の多い銘柄。株価は現在値・前日差・前日比（約20分遅れ）",
-                    "color": 0xD03B3B,
-                    "fields": [{"name": f"{i}. {sec}　+{dl:.2f}pt（シェア {cur:.1f}%）",
-                                "value": stock_lines(sec, sl["tops"]), "inline": False}
-                               for i, (dl, cur, sec) in enumerate(ups, 1)]})
-    if dns:
-        out.append({"title": f"🟦 {LABEL} {sl['label']} 資金流出 1位",
-                    "description": f"シェアが減った業種と、主な銘柄（前の枠で売買代金が多かった銘柄を優先）",
-                    "color": 0x2A78D6,
-                    "fields": [{"name": f"{i}. {sec}　{dl:.2f}pt（シェア {cur:.1f}%）",
-                                "value": stock_lines(sec, tops_prev if tops_prev.get(sec) else sl["tops"]),
-                                "inline": False}
-                               for i, (dl, cur, sec) in enumerate(dns, 1)],
-                    "footer": {"text": f"{LABEL}構成銘柄・Yahoo Financeの5分足から概算。投資判断はご自身で。"}})
-    if PAGE_URL and out:
-        out[0]["url"] = PAGE_URL
+    lean = ("買い優勢" if f["up"] >= 2 * f["down"] else "売り優勢" if f["down"] >= 2 * f["up"] else "まちまち")
+    total = yen(f["total"]) + (f"（同時刻の20日平均比 ×{f['tot_ratio']:.2f}）" if f["tot_ratio"] else "")
+    ref = "前日終値からの変化" if k == 0 else "この30分の変化"
+    head = {"title": f"{LABEL} {sl['label']} {lean}　{dt.month}/{dt.day}({wd})",
+            "description": f"値上がり **{f['up']}** / 値下がり **{f['down']}**　平均 **{f['avg']:+.2f}%**\n"
+                           f"売買代金 {total}\n枠内＝{ref}（約20分遅れ）",
+            "color": {"買い優勢": 0xD03B3B, "売り優勢": 0x2A78D6}.get(lean, 0x8A8A8A)}
+    if PAGE_URL:
+        head["url"] = PAGE_URL
+    out = [head]
+    for side, title, color in ((1, "🟥 買われている業種", 0xD03B3B), (-1, "🟦 売られている業種", 0x2A78D6)):
+        rows = sorted((r for r in f["rows"] if r["side"] == side), key=lambda r: -abs(r["net"]))[:n_sec]
+        if rows:
+            out.append({"title": title, "color": color, "fields": [field(r) for r in rows]})
+    if len(out) == 1:
+        head["description"] += "\n\n商いを伴って動いた業種はなし（様子見）"
+    out[-1]["footer"] = {"text": "今の状況の確認用で、次の値動きの予測ではありません。Yahoo Financeの5分足から概算。"}
     return out
 
 

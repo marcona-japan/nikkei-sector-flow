@@ -68,7 +68,7 @@ def snapshot(codes: list[str]) -> dict:
     連続して失敗したら打ち切る"""
     sess = requests.Session()
     sess.headers.update(UA)
-    out, fails = {}, 0
+    out, fails, pauses = {}, 0, 0
     for c in codes:
         r = quote(sess, c)
         if r:
@@ -77,27 +77,42 @@ def snapshot(codes: list[str]) -> dict:
         else:
             fails += 1
             if fails >= 8:
-                DIAG.append("連続して取得できないため打ち切り")
-                break
+                if pauses >= 2:
+                    DIAG.append("連続して取得できないため打ち切り")
+                    break
+                pauses += 1  # 一時的に止められたら少し待って続きから
+                fails = 0
+                time.sleep(40)
         time.sleep(0.35)
+    if pauses and len(out) >= len(codes) * 0.5:  # 止められていた間の銘柄を取り直す
+        for c in [c for c in codes if c not in out]:
+            r = quote(sess, c)
+            if r:
+                out[r[0]] = r[1]
+            time.sleep(0.5)
     return out
 
 
 def slot_shares(cur: dict, prev: dict | None, sec_of: dict, name_of: dict) -> dict:
     """2つの記録の売買代金の差から、業種別シェアと業種ごとの売買代金上位銘柄"""
-    diff = {}
-    for c, (_, _, tv) in cur.items():
+    diff, px = {}, {}
+    for c, (p1, pc, tv) in cur.items():
+        if prev and c not in prev:  # 始点の記録がない銘柄は、当日累計が丸ごと入ってしまうため除く
+            continue
         p = prev.get(c, [0, 0, 0])[2] if prev else 0.0
         v = max(tv - p, 0.0)
         if v > 0 and c in sec_of:
             diff[c] = v
+            p0 = prev[c][0] if prev else pc  # 最初の枠は前日終値から
+            if p0 and p1:
+                px[c] = [round((p1 / p0 - 1) * 100, 3), round(v)]
     tot = sum(diff.values())
     if not tot:
-        return {"total": 0, "shares": {}, "tops": {}}
+        return {"total": 0, "shares": {}, "tops": {}, "px": {}}
     by = {}
     for c, v in diff.items():
         by.setdefault(sec_of[c], []).append((v, c))
-    return {"total": round(tot),
+    return {"total": round(tot), "px": px,
             "shares": {s: round(sum(v for v, _ in xs) / tot * 100, 3) for s, xs in by.items()},
             "tops": {s: [[c, name_of.get(c, c)] for v, c in sorted(xs, reverse=True)[:5]] for s, xs in by.items()}}
 
