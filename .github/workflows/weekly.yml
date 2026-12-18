@@ -25,5 +25,8 @@ jobs:
       - name: 集計・通知
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          DISCORD_WEBHOOK_N225: ${{ secrets.DISCORD_WEBHOOK_N225 }}
+          DISCORD_WEBHOOK_FX: ${{ secrets.DISCORD_WEBHOOK_FX }}
+          DISCORD_WEBHOOK_NEWS: ${{ secrets.DISCORD_WEBHOOK_NEWS }}
           DISCORD_WEBHOOK_WEEKLY: ${{ secrets.DISCORD_WEBHOOK_WEEKLY }}
         run: python scripts/weekly.py --notify ${{ inputs.notify || 'on' }}
