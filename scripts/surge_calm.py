@@ -79,12 +79,43 @@ def universe() -> dict[str, str]:
     return names
 
 
+def fill_last(close: pd.DataFrame, vol: pd.DataFrame) -> pd.DataFrame:
+    """深夜0時を過ぎると、Yahooの日足は最新日の終値だけ空になる。引け後の現在値（15:30の値）で補う"""
+    day = close.index[-1]
+    miss = [c for c in close.columns if pd.isna(close.at[day, c]) and vol.at[day, c] > 0]
+    if len(miss) < 0.2 * len(close.columns):
+        return close
+    from concurrent.futures import ThreadPoolExecutor
+
+    def get(c):
+        for i in range(3):
+            try:
+                r = requests.get(f"https://query1.finance.yahoo.com/v8/finance/chart/{c}",
+                                 params={"range": "1d", "interval": "1d"}, headers=UA, timeout=20)
+                r.raise_for_status()
+                m = r.json()["chart"]["result"][0]["meta"]
+                t = datetime.fromtimestamp(m["regularMarketTime"], JST)
+                if t.date() == day.date() and (t.hour, t.minute) >= (15, 25):
+                    return float(m["regularMarketPrice"])
+                return np.nan
+            except Exception:  # noqa: BLE001
+                time.sleep(2 * (i + 1))
+        return np.nan
+    with ThreadPoolExecutor(6) as ex:
+        got = dict(zip(miss, ex.map(get, miss)))
+    close = close.copy()
+    for c, v in got.items():
+        close.at[day, c] = v
+    print(f"{day:%m/%d}の終値を現在値で補完: {sum(np.isfinite(v) for v in got.values())}/{len(miss)}銘柄")
+    return close
+
+
 def prices(codes: list[str]) -> tuple[pd.DataFrame, pd.DataFrame]:
     """(終値（分割調整済み・配当は未調整）, 売買代金の概算・億円)"""
     import yfinance as yf
 
     d = yf.download([c + ".T" for c in codes], period="5y", auto_adjust=False, progress=False, threads=True)
-    close = d["Close"].dropna(how="all")
+    close = fill_last(d["Close"], d["Volume"]).dropna(how="all")
     vol = d["Volume"].reindex_like(close)
     close.columns = vol.columns = [c[:-2] for c in close.columns]
     return close, close * vol / 1e8
@@ -441,6 +472,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--notify", choices=["on", "off"], default="off")
     ap.add_argument("--test", action="store_true", help="日付の確認をせず今すぐ作る（タイトルに【テスト】）")
+    ap.add_argument("--note", default="", help="通知の先頭に付ける一言（訂正など）")
     ap.add_argument("--latest", action="store_true", help="日付の確認をせず、最新の営業日の分を本番の形で送る")
     a = ap.parse_args()
     names = universe()
@@ -450,6 +482,12 @@ def main() -> None:
     if day != now.date() and not (a.test or a.latest):
         print(f"本日({now.date()})のデータがないため送信しません（休場日の可能性・最新{day}）")
         return
+    # 再送のときも、直近の引け済み営業日の株価でなければ中止する（深夜などに最新日が欠けることがあるため）
+    want = now.date() if now.hour >= 16 else now.date() - timedelta(days=1)
+    while not is_bd(want):
+        want -= timedelta(days=1)
+    if a.latest and day != want:
+        raise SystemExit(f"{want}の株価がまだ取れないため送信しません（最新{day}）")
     if close.iloc[-1].notna().mean() < 0.8 or turn.iloc[-1].gt(0).mean() < 0.8:
         raise SystemExit("当日の株価がそろっていないため中止")
     x = prepare(close, turn)
@@ -472,6 +510,8 @@ def main() -> None:
     emb, content = message(soon, base2, wait, fire, n_wait, n_fire, names, idx, day)
     if a.test:
         emb["title"] = "【テスト】" + emb["title"]
+    if a.note:
+        content, emb["description"] = f"{a.note}\n{content}"[:1900], f"**{a.note}**\n{emb['description']}"
     print(content)
     print(json.dumps(emb, ensure_ascii=False, indent=1))
     if a.notify == "on":
