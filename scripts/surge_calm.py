@@ -8,6 +8,8 @@
 売買代金は、その日の対象銘柄の中央値で割って市場全体の増減を除く。それでも市場全体の商いが
 飛び抜けた日（指数の銘柄入れ替えなど）は、急増日として数えない。
 
+時期の目安: 過去5年の同じ形の例から、今後20営業日の再点火・崩れの割合と、再点火しやすい期間を出す。
+
 決算は通知のたびに確認する。
 - 次回: JPX「決算発表予定日」のExcel。載っていない銘柄は、前年の同じ時期の決算短信からの見込み
 - 前回: TDnet（やのしん TDnet WebAPI）の決算短信。急増のきっかけが決算だったかも表示する
@@ -47,6 +49,9 @@ MARKET_SPIKE = 1.35              # 商いの中央値がこの倍率以上の日
 TOTAL_SPIKE = 1.25               # 同じく、合計（大型株への集中）での倍率
 MIN_TURN = 5.0                   # 通知する最低売買代金（億円・急増前の中央値と当日の大きい方）
 MAX_WAIT, MAX_FIRE = 6, 6
+AHEAD, TRACK = 20, 35           # 時期の目安: 何営業日先までを見るか・過去例を追う日数
+OWN_W = 20                       # 銘柄自身の実績を混ぜる重み（大きいほど全体の実績寄り）
+SOON, N_SOON = 2, 3              # 短期候補: 何営業日以内・何銘柄
 WARN_BD = 5                      # 決算までこの営業日数以内なら⚠️
 
 
@@ -78,7 +83,7 @@ def prices(codes: list[str]) -> tuple[pd.DataFrame, pd.DataFrame]:
     """(終値（分割調整済み・配当は未調整）, 売買代金の概算・億円)"""
     import yfinance as yf
 
-    d = yf.download([c + ".T" for c in codes], period="4mo", auto_adjust=False, progress=False, threads=True)
+    d = yf.download([c + ".T" for c in codes], period="5y", auto_adjust=False, progress=False, threads=True)
     close = d["Close"].dropna(how="all")
     vol = d["Volume"].reindex_like(close)
     close.columns = vol.columns = [c[:-2] for c in close.columns]
@@ -151,6 +156,121 @@ def scan(x: dict, t: int) -> tuple[list[dict], list[dict]]:
     wait.sort(key=lambda r: r["cool"])
     fire.sort(key=lambda r: -r["turn"])
     return wait, fire
+
+
+# ---------------------------------------------------------------- 再点火の時期の目安（過去5年の実績）
+def episodes(x: dict) -> pd.DataFrame:
+    """過去の「急増→沈静化」の例と、その後どうなったか（f=再点火 / b=崩れ / n=どちらもなし / c=追跡中）"""
+    P, N, H, T = (x[k].to_numpy() for k in ("close", "norm", "ret", "turn"))
+    med = lambda a: pd.DataFrame(a).shift(1).rolling(20, min_periods=15).median().to_numpy()  # noqa: E731
+    B, BT = med(N), med(T)
+    L = len(P)
+    surge = (N >= SURGE_X * B) & (H >= SURGE_UP) & ~x["spike"][:, None]
+    out = []
+    for j, code in enumerate(x["close"].columns):
+        p, v, h, last = P[:, j], N[:, j], H[:, j], -9
+        for s in np.where(surge[:, j])[0]:
+            prev, last = last, s
+            if s < 21 or s - prev <= 1:
+                continue
+            for t in range(s + K_MIN, min(s + K_MAX + 1, L)):
+                if surge[t, j]:
+                    break
+                w = v[t - 1:t + 1]
+                if np.isnan(w).any() or np.isnan(p[t]) or not (np.abs(h[t - 1:t + 1]) <= QUIET).all():
+                    continue
+                if w.mean() > COOL * np.nanmax(v[s:t + 1]) or p[t] - p[s - 1] < KEEP * (p[s] - p[s - 1]):
+                    continue
+                if max(T[t, j], BT[s, j]) < MIN_TURN:
+                    break
+                res, days, hi = "n", TRACK, np.nanmax(p[s:t + 1])
+                for u in range(t + 1, min(t + TRACK, L - 1) + 1):
+                    if p[u] > hi and h[u] >= FIRE_UP and v[u] >= FIRE_X * np.mean(v[u - 2:u]):
+                        res, days = "f", u - t
+                        break
+                    if p[u] < p[s - 1]:
+                        res, days = "b", u - t
+                        break
+                    if p[u] > hi:
+                        hi = p[u]
+                if res == "n" and t + TRACK > L - 1:
+                    res, days = "c", L - 1 - t
+                out.append((code, s, t, res, days))
+                break
+    return pd.DataFrame(out, columns=["code", "s", "t", "res", "days"])
+
+
+def add_bd(d: date, n: int) -> date:
+    while n > 0:
+        d += timedelta(days=1)
+        n -= is_bd(d)
+    return d
+
+
+def forecast(ep: pd.DataFrame, r: dict, t: int, day: date) -> dict:
+    """静かになってからの日数が同じだった過去例から、今後の割合と時期を出す。
+
+    検証（過去5年・約3,500例）では、銘柄自身の過去の周期で日数を当てるより、全体の実績の方が誤差が小さい。
+    このため時期は全体の実績から出し、銘柄自身の実績は再点火の割合にだけ少し反映する。
+    """
+    mine = ep[ep.code == r["code"]]
+    cur = mine[(mine.res == "c") & (mine.t <= t)]
+    a = min(int(t - cur.t.iloc[-1]), K_MAX - K_MIN) if len(cur) else 0  # 静かになって何日たったか
+    q = ep[ep.res != "c"]
+    risk = q[q.days > a]
+    ahead = risk[risk.days <= a + AHEAD]
+    f = ahead[ahead.res == "f"]
+    pf, pb = len(f) / len(risk), (ahead.res == "b").mean() * len(ahead) / len(risk)
+    lo, hi = (int(round(v)) for v in (f.days - a).quantile([0.25, 0.75]))
+    own = mine[mine.res != "c"]
+    n, k = len(own), int(((own.res == "f") & (own.days <= AHEAD)).sum())
+    base = ((q.res == "f") & (q.days <= AHEAD)).mean()
+    pf = min(pf * ((k + OWN_W * base) / (n + OWN_W)) / base, 1 - pb)
+    since = (own.days + own.t - own.s)[(own.res == "f") & (own.days <= AHEAD)]
+    return {"p": pf, "pb": pb, "from": add_bd(day, max(lo, 1)), "to": add_bd(day, max(hi, 2)),
+            "n": n, "k": k, "since": float(since.median()) if k else None}
+
+
+def soon_model(x: dict, ep: pd.DataFrame):
+    """2営業日以内に再点火する確率（急増後の高値までの距離と、普段の値動きの大きさによるロジスティック回帰）
+
+    検証（前半で推定・後半で確認）: 毎日の上位3銘柄の再点火は17%（全体は9%）。
+    """
+    P = x["close"].to_numpy()
+    V = x["ret"].rolling(20).std().to_numpy()
+    col = {c: j for j, c in enumerate(x["close"].columns)}
+    rows = []
+    for e in ep.itertuples():
+        j = col[e.code]
+        end = e.t + (e.days if e.res in ("f", "b") else TRACK)
+        for t in range(e.t, min(end, e.s + K_MAX + 1, len(P) - SOON)):
+            rows.append(((np.nanmax(P[e.s:t + 1, j]) / P[t, j] - 1) * 100, V[t, j], e.res == "f" and e.t + e.days <= t + SOON))
+    a = np.array(rows, dtype=float)
+    a = a[np.isfinite(a).all(axis=1)]
+    lo, hi = np.quantile(a[:, :2], [0.01, 0.99], axis=0)
+    f = np.clip(a[:, :2], lo, hi)
+    m, sd, y = f.mean(axis=0), f.std(axis=0), a[:, 2]
+    X, w = np.c_[np.ones(len(f)), (f - m) / sd], np.zeros(3)
+    for _ in range(30):
+        q = 1 / (1 + np.exp(-X @ w))
+        w -= np.linalg.solve((X * (q * (1 - q))[:, None]).T @ X + 1e-6 * np.eye(3), X.T @ (q - y))
+    print(f"短期モデル: {len(y)}例 平均{y.mean() * 100:.1f}% 係数{w.round(2)}")
+
+    def prob(r: dict) -> float:
+        v = np.clip([(r["hi"] / r["last"] - 1) * 100, V[-1, col[r["code"]]]], lo, hi)
+        return float(1 / (1 + np.exp(-(w[0] + ((v - m) / sd) @ w[1:]))))
+    return prob, float(y.mean())
+
+
+def forecast_text(f: dict, nxt: date | None) -> str:
+    s = f"時期の目安 **{f['from']:%-m/%-d}〜{f['to']:%-m/%-d}**（再点火 約{f['p'] * 100:.0f}%・崩れ 約{f['pb'] * 100:.0f}%）"
+    if nxt and f["from"] <= nxt <= f["to"]:
+        s += " ⚠️期間中に決算"
+    if f["n"]:
+        s += f"\nこの銘柄の過去5年: {f['n']}回中{f['k']}回 再点火" + (f"（急増から{f['since']:.0f}営業日前後）" if f["k"] else "")
+    else:
+        s += "\nこの銘柄の過去5年: 同じ形の例なし"
+    return s
 
 
 # ---------------------------------------------------------------- 決算
@@ -231,7 +351,7 @@ def past_results(code: str) -> list[datetime] | None:
 
 
 def earnings(code: str, surge: date, prev_bd: date, today: date, sched: dict[str, date] | None) -> dict:
-    """{'text': 表示文, 'near': 決算が近いか}"""
+    """{'text': 表示文, 'near': 決算が近いか, 'next': 次回の日付}"""
     past = past_results(code)
     nxt, kind = None, ""
     if sched and code in sched:
@@ -262,7 +382,7 @@ def earnings(code: str, surge: date, prev_bd: date, today: date, sched: dict[str
         if past[0].date() == today:
             near = True
             text += " · ⚠️ 本日決算を発表"
-    return {"text": text, "near": near}
+    return {"text": text, "near": near, "next": nxt}
 
 
 # ---------------------------------------------------------------- 通知文
@@ -270,7 +390,7 @@ def yen(v: float) -> str:
     return f"{v:,.0f}円" if v >= 1000 else f"{v:,.1f}円"
 
 
-def line(r: dict, names: dict[str, str], idx: pd.DatetimeIndex, fire: bool) -> str:
+def line(r: dict, names: dict[str, str], idx: pd.DatetimeIndex, fire: bool, soon: bool = False) -> str:
     import unicodedata
     nm = unicodedata.normalize("NFKC", names.get(r["code"], r["code"]))
     top = f"**{r['code']} {nm}** {yen(r['last'])}（{r['ret']:+.1f}%）· {r['turn']:,.0f}億円"
@@ -279,6 +399,9 @@ def line(r: dict, names: dict[str, str], idx: pd.DatetimeIndex, fire: bool) -> s
         mid = f"{ev} → 沈静化 → 本日、商いが直前2日の{r['vs_prev']:.1f}倍で{yen(r['hi'])}を突破"
     else:
         mid = f"{ev} → 商いはピークの{r['cool'] * 100:.0f}%　再点火 {yen(r['hi'])}超 / 崩れ {yen(r['pre'])}割れ"
+        if soon:
+            mid = f"**{SOON}営業日以内の再点火 約{r['p2'] * 100:.0f}%**（高値まであと{max(r['hi'] / r['last'] - 1, 0) * 100:.1f}%）\n" + mid
+        mid += "\n" + forecast_text(r["fc"], r["earn"]["next"])
     return f"{top}\n{mid}\n{r['earn']['text']}"
 
 
@@ -294,21 +417,23 @@ def fields(title: str, rows: list[str]) -> list[dict]:
     return [{"name": title if i == 0 else "（続き）", "value": v, "inline": False} for i, v in enumerate(out)]
 
 
-def message(wait, fire, n_wait, n_fire, names, idx, day: date) -> tuple[dict, str]:
+def message(soon, base2, wait, fire, n_wait, n_fire, names, idx, day: date) -> tuple[dict, str]:
     w = [line(r, names, idx, False) for r in wait]
     f = [line(r, names, idx, True) for r in fire]
+    q = [line(r, names, idx, False, True) for r in soon]
+    d1, d2 = add_bd(day, 1), add_bd(day, SOON)
     more = lambda n, k: f"（{n}件中{k}件）" if n > k else ""  # noqa: E731
     emb = {
         "title": f"🔥 急増 → 沈静化 → 次待ち {day:%m/%d}",
         "description": "見張る候補を探すための一覧で、買いサインではありません。過去2年の検証では、再点火の5営業日後に平均を上回ったのは44%でした。",
         "color": 0xD9662B,
-        "fields": fields("🚀 本日、再点火" + more(n_fire, len(f)), f) + fields("⏳ まだ静か（再点火待ち）" + more(n_wait, len(w)), w),
-        "footer": {"text": "再点火＝急増後の終値の高値、崩れ＝急増前日の終値。売買代金は終値×出来高の概算。決算: JPX・TDnet"},
+        "fields": fields(f"🎯 {d1:%-m/%-d}〜{d2:%-m/%-d}に再点火する候補（全体の平均は約{base2 * 100:.0f}%）", q) + fields("🚀 本日、再点火" + more(n_fire, len(f)), f) + fields("⏳ そのほかの再点火待ち" + more(n_wait, len(w)), w),
+        "footer": {"text": "再点火＝急増後の終値の高値、崩れ＝急増前日の終値。売買代金は終値×出来高の概算。時期の目安＝過去5年の似た例で、再点火したうちの半分が入った期間。割合は今後20営業日。決算: JPX・TDnet"},
     }
     import unicodedata
     nm = lambda r: unicodedata.normalize("NFKC", names.get(r["code"], r["code"]))  # noqa: E731
-    warn = [nm(r) for r in fire + wait if r["earn"]["near"]]
-    content = f"再点火 {day:%m/%d}｜{'・'.join(nm(r) for r in fire) or 'なし'}｜次待ち {n_wait}件" + (f"｜⚠️決算間近 {'・'.join(warn)}" if warn else "")
+    warn = [nm(r) for r in soon + fire + wait if r["earn"]["near"]]
+    content = f"🎯 {d1:%-m/%-d}〜{d2:%-m/%-d}の候補 {'・'.join(nm(r) for r in soon) or 'なし'}｜本日の再点火 {'・'.join(nm(r) for r in fire) or 'なし'}" + (f"｜⚠️決算間近 {'・'.join(warn)}" if warn else "")
     return emb, content[:1900]
 
 
@@ -316,26 +441,35 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--notify", choices=["on", "off"], default="off")
     ap.add_argument("--test", action="store_true", help="日付の確認をせず今すぐ作る（タイトルに【テスト】）")
+    ap.add_argument("--latest", action="store_true", help="日付の確認をせず、最新の営業日の分を本番の形で送る")
     a = ap.parse_args()
     names = universe()
     close, turn = prices(sorted(names))
     idx, now = close.index, datetime.now(JST)
     day = idx[-1].date()
-    if day != now.date() and not a.test:
+    if day != now.date() and not (a.test or a.latest):
         print(f"本日({now.date()})のデータがないため送信しません（休場日の可能性・最新{day}）")
         return
     if close.iloc[-1].notna().mean() < 0.8 or turn.iloc[-1].gt(0).mean() < 0.8:
         raise SystemExit("当日の株価がそろっていないため中止")
     x = prepare(close, turn)
     print(f"{day} {close.shape[1]}銘柄（当日の終値あり {int(close.iloc[-1].notna().sum())}）· 急増日に数えない日:",
-          [f"{d:%m/%d}" for d, s in zip(idx, x["spike"]) if s])
+          [f"{d:%m/%d}" for d, s in list(zip(idx, x["spike"]))[-60:] if s])
     wait, fire = scan(x, len(idx) - 1)
-    n_wait, n_fire = len(wait), len(fire)
-    wait, fire = wait[:MAX_WAIT], fire[:MAX_FIRE]
+    n_fire, fire = len(fire), fire[:MAX_FIRE]
+    ep = episodes(x)
+    print("過去例:", len(ep), ep.res.value_counts().to_dict())
+    prob, base2 = soon_model(x, ep)
+    for r in wait:
+        r["fc"], r["p2"] = forecast(ep, r, len(idx) - 1, day), prob(r)
+    wait.sort(key=lambda r: -r["p2"])
+    print("2営業日以内:", " ".join(f"{r['code']}={r['p2'] * 100:.0f}%" for r in wait))
+    soon, wait = wait[:N_SOON], sorted(wait[N_SOON:], key=lambda r: -r["fc"]["p"])
+    n_wait, wait = len(wait), wait[:MAX_WAIT]
     sched = jpx_schedule(day)
-    for r in fire + wait:
+    for r in soon + fire + wait:
         r["earn"] = earnings(r["code"], idx[r["s"]].date(), idx[r["s"] - 1].date(), day, sched)
-    emb, content = message(wait, fire, n_wait, n_fire, names, idx, day)
+    emb, content = message(soon, base2, wait, fire, n_wait, n_fire, names, idx, day)
     if a.test:
         emb["title"] = "【テスト】" + emb["title"]
     print(content)
