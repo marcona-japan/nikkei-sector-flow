@@ -17,6 +17,10 @@ on:
         description: "最新の営業日の分を本番の形で送る（引け後の再送用）"
         type: boolean
         default: false
+      note:
+        description: "先頭に付ける一言（訂正など・空でよい）"
+        type: string
+        default: ""
   # スクリプトを変更したプルリクエストでは、送信せずに動作だけ確認する
   pull_request:
     paths: ["scripts/surge_calm.py", ".github/workflows/surge_calm.yml"]
@@ -43,5 +47,6 @@ jobs:
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           DISCORD_WEBHOOK_N225: ${{ secrets.DISCORD_WEBHOOK_N225 }}
+          NOTE: ${{ inputs.note }}
           TZ: Asia/Tokyo
-        run: python scripts/surge_calm.py --notify ${{ inputs.notify || 'off' }} ${{ inputs.latest && '--latest' || inputs.test && '--test' || '' }}
+        run: python scripts/surge_calm.py --notify ${{ inputs.notify || 'off' }} ${{ inputs.latest && '--latest' || inputs.test && '--test' || '' }} --note "$NOTE"
