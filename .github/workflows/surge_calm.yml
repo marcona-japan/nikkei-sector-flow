@@ -13,6 +13,10 @@ on:
         description: "テスト（日付確認なしで今すぐ作る）"
         type: boolean
         default: true
+      latest:
+        description: "最新の営業日の分を本番の形で送る（引け後の再送用）"
+        type: boolean
+        default: false
   # スクリプトを変更したプルリクエストでは、送信せずに動作だけ確認する
   pull_request:
     paths: ["scripts/surge_calm.py", ".github/workflows/surge_calm.yml"]
@@ -40,4 +44,4 @@ jobs:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           DISCORD_WEBHOOK_N225: ${{ secrets.DISCORD_WEBHOOK_N225 }}
           TZ: Asia/Tokyo
-        run: python scripts/surge_calm.py --notify ${{ inputs.notify || 'off' }} ${{ inputs.test && '--test' || '' }}
+        run: python scripts/surge_calm.py --notify ${{ inputs.notify || 'off' }} ${{ inputs.latest && '--latest' || inputs.test && '--test' || '' }}
