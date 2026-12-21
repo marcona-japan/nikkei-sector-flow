@@ -1,0 +1,43 @@
+name: 急増→沈静化→再点火
+
+on:
+  # 定時実行は常駐スケジューラー（scheduler.yml・平日17:05）。手動実行用
+  workflow_dispatch:
+    inputs:
+      notify:
+        description: "Discord通知"
+        type: choice
+        options: ["off", "on"]
+        default: "off"
+      test:
+        description: "テスト（日付確認なしで今すぐ作る）"
+        type: boolean
+        default: true
+  # スクリプトを変更したプルリクエストでは、送信せずに動作だけ確認する
+  pull_request:
+    paths: ["scripts/surge_calm.py", ".github/workflows/surge_calm.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  surge_calm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: 確認だけ（送信しない）
+        if: github.event_name == 'pull_request'
+        run: python scripts/surge_calm.py --test --notify off
+      - name: レポート
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          DISCORD_WEBHOOK_N225: ${{ secrets.DISCORD_WEBHOOK_N225 }}
+          TZ: Asia/Tokyo
+        run: python scripts/surge_calm.py --notify ${{ inputs.notify || 'off' }} ${{ inputs.test && '--test' || '' }}

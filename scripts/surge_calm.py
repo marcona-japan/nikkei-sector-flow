@@ -1,0 +1,344 @@
+"""「急増 → 沈静化 → 再点火」銘柄の日次通知（平日の引け後・Discord #日経225）。
+
+対象: TOPIX500・日経225・グロース250・data/themes.json・data/watchlist.csv の銘柄
+- 急増   : 売買代金が直前20営業日の中央値の2倍以上で、前日比+3%以上（2〜15営業日前）
+- 沈静化 : 直近2日の平均売買代金が、急増後の最大の55%以下。直近2日の値動きは±4%以内
+- 値保ち : 急増日の上げ幅の60%以上を残している
+- 再点火 : 前日まで上の状態だった銘柄が、急増後の終値の高値を更新し、+2%以上・売買代金が直前2日平均の1.5倍以上
+売買代金は、その日の対象銘柄の中央値で割って市場全体の増減を除く。それでも市場全体の商いが
+飛び抜けた日（指数の銘柄入れ替えなど）は、急増日として数えない。
+
+決算は通知のたびに確認する。
+- 次回: JPX「決算発表予定日」のExcel。載っていない銘柄は、前年の同じ時期の決算短信からの見込み
+- 前回: TDnet（やのしん TDnet WebAPI）の決算短信。急増のきっかけが決算だったかも表示する
+確認できなかったときは「確認できず」と表示し、決算なしとは扱わない。
+
+※ 過去2年（2024/12〜2026/12・約570銘柄）の検証で、5営業日後の成績（対象銘柄の平均との差）は
+   沈静化 3,070件: 平均+0.3%・平均を上回った割合47% / 再点火 735件: 平均-0.1%・同44%。
+   どちらも優位性なし。売買サインではなく、値動きを見張る銘柄の候補探し用。
+"""
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import re
+import sys
+import time
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import requests
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import notify  # noqa: E402
+
+ROOT = Path(__file__).resolve().parent.parent
+JST = timezone(timedelta(hours=9))
+UA = {"User-Agent": "Mozilla/5.0 (nikkei-sector-flow)"}
+
+SURGE_X, SURGE_UP = 2.0, 3.0     # 急増: 倍率・前日比%
+K_MIN, K_MAX = 2, 15             # 急増から何営業日後までを見るか
+COOL, KEEP, QUIET = 0.55, 0.6, 4.0
+FIRE_UP, FIRE_X = 2.0, 1.5       # 再点火: 前日比%・直前2日平均の売買代金との比
+MARKET_SPIKE = 1.35              # 商いの中央値がこの倍率以上の日は急増日に数えない
+TOTAL_SPIKE = 1.25               # 同じく、合計（大型株への集中）での倍率
+MIN_TURN = 5.0                   # 通知する最低売買代金（億円・急増前の中央値と当日の大きい方）
+MAX_WAIT, MAX_FIRE = 6, 6
+WARN_BD = 5                      # 決算までこの営業日数以内なら⚠️
+
+
+# ---------------------------------------------------------------- 銘柄と株価
+def universe() -> dict[str, str]:
+    names: dict[str, str] = {}
+    for f in ("watchlist.csv", "constituents_g250.csv", "constituents.csv"):
+        c = pd.read_csv(ROOT / "data" / f, dtype=str)
+        names.update({str(k).strip().upper(): str(v).strip() for k, v in zip(c.code, c.name)})
+    for codes in json.loads((ROOT / "data" / "themes.json").read_text())["themes"].values():
+        for x in codes:
+            names.setdefault(x, x)
+    try:  # TOPIX500（JPXの規模区分）を足し、名前のない銘柄を補う
+        import constituents
+        j = constituents.fetch_jpx_all()
+        full = {str(k).strip().upper(): str(v).strip() for k, v in zip(j["コード"], j["銘柄名"])}
+        big = j["規模区分"].astype(str).str.contains("Core30|Large70|Mid400")
+        for k in j.loc[big, "コード"]:
+            k = str(k).strip().upper()
+            names.setdefault(k, full[k])
+        names = {k: full.get(k, v) if k == v else v for k, v in names.items()}
+        print(f"対象 {len(names)}銘柄（うちTOPIX500 {int(big.sum())}）")
+    except Exception as e:  # noqa: BLE001
+        print("TOPIX500の追加に失敗（手元のリストだけで続行）:", e)
+    return names
+
+
+def prices(codes: list[str]) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """(終値（分割調整済み・配当は未調整）, 売買代金の概算・億円)"""
+    import yfinance as yf
+
+    d = yf.download([c + ".T" for c in codes], period="4mo", auto_adjust=False, progress=False, threads=True)
+    close = d["Close"].dropna(how="all")
+    vol = d["Volume"].reindex_like(close)
+    close.columns = vol.columns = [c[:-2] for c in close.columns]
+    return close, close * vol / 1e8
+
+
+# ---------------------------------------------------------------- 判定
+def prepare(close: pd.DataFrame, turn: pd.DataFrame) -> dict:
+    turn = turn.where(turn > 0)
+    m = turn.median(axis=1)
+    over = lambda y: y / y.shift(1).rolling(20, min_periods=15).median()  # noqa: E731
+    # 大型株に商いが集中する銘柄入れ替えの日は合計にだけ出るため、中央値と合計の両方で見る
+    total = over(turn.sum(axis=1))
+    spike = (over(m) >= MARKET_SPIKE) | (total >= TOTAL_SPIKE)
+    print("市場全体の商い（合計・平常比）:", " ".join(f"{d:%m/%d}={v:.2f}" for d, v in total.tail(16).items()))
+    return {
+        "close": close, "turn": turn, "ret": close.pct_change(fill_method=None) * 100,
+        "norm": turn.div(m, axis=0) * m.median(),
+        "spike": spike.to_numpy(),
+    }
+
+
+def calm(x: dict, code: str, t: int) -> dict | None:
+    """t日目の時点で「急増→沈静化」の状態なら内容を返す"""
+    p, v, h = (x[k][code].to_numpy() for k in ("close", "norm", "ret"))
+    if np.isnan(p[t]) or np.isnan(v[t - 1:t + 1]).any() or not (np.abs(h[t - 1:t + 1]) <= QUIET).all():
+        return None
+    for k in range(K_MIN, K_MAX + 1):
+        s = t - k
+        if s < 20:
+            return None
+        if x["spike"][s] or not h[s] >= SURGE_UP or np.isnan(v[s]):
+            continue
+        b = v[s - 20:s]
+        if np.isfinite(b).sum() < 15:
+            continue
+        b = np.nanmedian(b)
+        if v[s] < SURGE_X * b or v[t - 1:t + 1].mean() > COOL * np.nanmax(v[s:t + 1]):
+            continue
+        if (p[t] - p[s - 1]) < KEEP * (p[s] - p[s - 1]):
+            continue
+        return {"code": code, "s": s, "mult": v[s] / b, "up": h[s],
+                "cool": v[t - 1:t + 1].mean() / np.nanmax(v[s:t + 1]),
+                "hi": float(np.nanmax(p[s:t + 1])), "pre": float(p[s - 1]), "last": float(p[t]), "ret": h[t],
+                "turn": float(x["turn"][code].iloc[t]),
+                "base_turn": float(np.nanmedian(x["turn"][code].iloc[s - 20:s]))}
+    return None
+
+
+def fired(x: dict, code: str, t: int) -> dict | None:
+    """前日まで沈静化していて、t日目に再点火したか"""
+    y = calm(x, code, t - 1)
+    if not y:
+        return None
+    p, h, v = x["close"][code].iloc[t], x["ret"][code].iloc[t], x["norm"][code]
+    before = v.iloc[t - 2:t].mean()  # 静かだった直前2日の平均
+    if not (p > y["hi"] and h >= FIRE_UP and v.iloc[t] >= FIRE_X * before):
+        return None
+    return {**y, "last": float(p), "ret": float(h), "turn": float(x["turn"][code].iloc[t]),
+            "vs_prev": float(v.iloc[t] / before)}
+
+
+def scan(x: dict, t: int) -> tuple[list[dict], list[dict]]:
+    wait, fire = [], []
+    for c in x["close"].columns:
+        f = fired(x, c, t)
+        r = f or calm(x, c, t)
+        if r and max(r["turn"], r["base_turn"]) >= MIN_TURN:
+            (fire if f else wait).append(r)
+    wait.sort(key=lambda r: r["cool"])
+    fire.sort(key=lambda r: -r["turn"])
+    return wait, fire
+
+
+# ---------------------------------------------------------------- 決算
+def is_bd(d: date) -> bool:
+    import jpholiday
+    return d.weekday() < 5 and not jpholiday.is_holiday(d) and (d.month, d.day) not in {(12, 31), (1, 1), (1, 2), (1, 3)}
+
+
+def bdays_until(a: date, b: date) -> int:
+    n, d = 0, a
+    while d < b:
+        d += timedelta(days=1)
+        n += is_bd(d)
+    return n
+
+
+def parse_jpx(book: bytes) -> dict[str, date]:
+    """決算発表予定日のExcel（見出し行の位置が変わっても読めるよう、列名で探す）"""
+    out: dict[str, date] = {}
+    for df in pd.read_excel(io.BytesIO(book), sheet_name=None, header=None, dtype=object).values():
+        head = None
+        for i in range(min(15, len(df))):
+            cells = [re.sub(r"\s", "", str(v)) for v in df.iloc[i]]
+            ci = next((j for j, v in enumerate(cells) if "コード" in v), None)
+            di = next((j for j, v in enumerate(cells) if "予定日" in v and len(v) < 40), None)
+            if ci is not None and di is not None and ci != di:
+                head = (i, ci, di)
+                break
+        if not head:
+            continue
+        i, ci, di = head
+        for code, d in zip(df.iloc[i + 1:, ci], df.iloc[i + 1:, di]):
+            code = re.sub(r"\.0$", "", str(code)).strip().upper()[:4]
+            d = pd.to_datetime(d, errors="coerce") if not isinstance(d, (int, float)) else pd.NaT
+            if re.fullmatch(r"\d[\dA-Z]\d[\dA-Z]", code) and pd.notna(d):
+                out[code] = d.date()
+    return out
+
+
+def jpx_schedule(today: date) -> dict[str, date] | None:
+    page = "https://www.jpx.co.jp/listing/event-schedules/financial-announcement/index.html"
+    try:
+        r = requests.get(page, headers=UA, timeout=30)
+        r.raise_for_status()
+        links = sorted(set(re.findall(r'href="([^"]+\.xlsx?)"', r.text)))
+        out: dict[str, date] = {}
+        for l in links:
+            b = requests.get(requests.compat.urljoin(page, l), headers=UA, timeout=60)
+            b.raise_for_status()
+            for c, d in parse_jpx(b.content).items():
+                if d >= today and (c not in out or d < out[c]):
+                    out[c] = d
+            print(f"JPX決算予定 {l.rsplit('/', 1)[-1]}: 累計{len(out)}銘柄")
+        return out if links else None
+    except Exception as e:  # noqa: BLE001
+        print("JPXの決算発表予定日を取得できません:", e)
+        return None
+
+
+def past_results(code: str) -> list[datetime] | None:
+    """決算短信の開示日時（新しい順）。取得できなければ None"""
+    for i in range(2):
+        try:
+            r = requests.get(f"https://webapi.yanoshin.jp/webapi/tdnet/list/{code}.json?limit=60", headers=UA, timeout=30)
+            r.raise_for_status()
+            items = [it.get("Tdnet", it) for it in r.json().get("items", [])]
+            ts = [datetime.fromisoformat(str(it["pubdate"])) for it in items
+                  if "決算短信" in str(it.get("title", "")) and "訂正" not in str(it.get("title", ""))]
+            return sorted(set(ts), reverse=True)
+        except Exception as e:  # noqa: BLE001
+            print(f"{code} の決算短信を取得できません:", e)
+            time.sleep(3)
+    return None
+
+
+def earnings(code: str, surge: date, prev_bd: date, today: date, sched: dict[str, date] | None) -> dict:
+    """{'text': 表示文, 'near': 決算が近いか}"""
+    past = past_results(code)
+    nxt, kind = None, ""
+    if sched and code in sched:
+        nxt, kind = sched[code], "予定"
+    elif past:
+        est = sorted(d for d in (t.date() + timedelta(days=364) for t in past) if d >= today)
+        # 直近の決算から60日以上たった時期だけを次回とみなす（同じ四半期の前年分を拾わない）
+        est = [d for d in est if (d - past[0].date()).days >= 60]
+        if est and (est[0] - past[0].date()).days <= 130:
+            nxt = est[0]
+            while not is_bd(nxt):
+                nxt += timedelta(days=1)
+            kind = "前年の時期からの見込み" + ("・JPXは確認できず" if sched is None else "")
+    near = False
+    if nxt:
+        n = bdays_until(today, nxt)
+        near = n <= WARN_BD
+        when = "本日" if n == 0 else f"あと{n}営業日"
+        text = f"{'⚠️ ' if near else ''}次回決算 {nxt:%-m/%-d}{'' if kind == '予定' else 'ごろ'}（{kind}・{when}）"
+    else:
+        text = "次回決算 " + ("確認できず" if past is None or sched is None else "予定日の公表なし")
+    if past:
+        text += f" · 前回 {past[0]:%-m/%-d}"
+        # 引け後の開示は翌営業日の株価に出る
+        lo, hi = datetime.combine(prev_bd, datetime.min.time()).replace(hour=15), datetime.combine(surge, datetime.min.time()).replace(hour=15)
+        if any(lo <= t < hi for t in past):
+            text += " · 急増は決算が材料"
+        if past[0].date() == today:
+            near = True
+            text += " · ⚠️ 本日決算を発表"
+    return {"text": text, "near": near}
+
+
+# ---------------------------------------------------------------- 通知文
+def yen(v: float) -> str:
+    return f"{v:,.0f}円" if v >= 1000 else f"{v:,.1f}円"
+
+
+def line(r: dict, names: dict[str, str], idx: pd.DatetimeIndex, fire: bool) -> str:
+    import unicodedata
+    nm = unicodedata.normalize("NFKC", names.get(r["code"], r["code"]))
+    top = f"**{r['code']} {nm}** {yen(r['last'])}（{r['ret']:+.1f}%）· {r['turn']:,.0f}億円"
+    ev = f"{idx[r['s']]:%-m/%-d}に{r['mult']:.1f}倍で{r['up']:+.1f}%"
+    if fire:
+        mid = f"{ev} → 沈静化 → 本日、商いが直前2日の{r['vs_prev']:.1f}倍で{yen(r['hi'])}を突破"
+    else:
+        mid = f"{ev} → 商いはピークの{r['cool'] * 100:.0f}%　再点火 {yen(r['hi'])}超 / 崩れ {yen(r['pre'])}割れ"
+    return f"{top}\n{mid}\n{r['earn']['text']}"
+
+
+def fields(title: str, rows: list[str]) -> list[dict]:
+    """Discordの1項目1024文字の上限を超えないよう分ける"""
+    out, cur = [], ""
+    for s in rows or ["該当なし"]:
+        if cur and len(cur) + len(s) + 2 > 1000:
+            out.append(cur)
+            cur = ""
+        cur += ("\n\n" if cur else "") + s
+    out.append(cur)
+    return [{"name": title if i == 0 else "（続き）", "value": v, "inline": False} for i, v in enumerate(out)]
+
+
+def message(wait, fire, n_wait, n_fire, names, idx, day: date) -> tuple[dict, str]:
+    w = [line(r, names, idx, False) for r in wait]
+    f = [line(r, names, idx, True) for r in fire]
+    more = lambda n, k: f"（{n}件中{k}件）" if n > k else ""  # noqa: E731
+    emb = {
+        "title": f"🔥 急増 → 沈静化 → 次待ち {day:%m/%d}",
+        "description": "見張る候補を探すための一覧で、買いサインではありません。過去2年の検証では、再点火の5営業日後に平均を上回ったのは44%でした。",
+        "color": 0xD9662B,
+        "fields": fields("🚀 本日、再点火" + more(n_fire, len(f)), f) + fields("⏳ まだ静か（再点火待ち）" + more(n_wait, len(w)), w),
+        "footer": {"text": "再点火＝急増後の終値の高値、崩れ＝急増前日の終値。売買代金は終値×出来高の概算。決算: JPX・TDnet"},
+    }
+    import unicodedata
+    nm = lambda r: unicodedata.normalize("NFKC", names.get(r["code"], r["code"]))  # noqa: E731
+    warn = [nm(r) for r in fire + wait if r["earn"]["near"]]
+    content = f"再点火 {day:%m/%d}｜{'・'.join(nm(r) for r in fire) or 'なし'}｜次待ち {n_wait}件" + (f"｜⚠️決算間近 {'・'.join(warn)}" if warn else "")
+    return emb, content[:1900]
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--notify", choices=["on", "off"], default="off")
+    ap.add_argument("--test", action="store_true", help="日付の確認をせず今すぐ作る（タイトルに【テスト】）")
+    a = ap.parse_args()
+    names = universe()
+    close, turn = prices(sorted(names))
+    idx, now = close.index, datetime.now(JST)
+    day = idx[-1].date()
+    if day != now.date() and not a.test:
+        print(f"本日({now.date()})のデータがないため送信しません（休場日の可能性・最新{day}）")
+        return
+    if close.iloc[-1].notna().mean() < 0.8 or turn.iloc[-1].gt(0).mean() < 0.8:
+        raise SystemExit("当日の株価がそろっていないため中止")
+    x = prepare(close, turn)
+    print(f"{day} {close.shape[1]}銘柄（当日の終値あり {int(close.iloc[-1].notna().sum())}）· 急増日に数えない日:",
+          [f"{d:%m/%d}" for d, s in zip(idx, x["spike"]) if s])
+    wait, fire = scan(x, len(idx) - 1)
+    n_wait, n_fire = len(wait), len(fire)
+    wait, fire = wait[:MAX_WAIT], fire[:MAX_FIRE]
+    sched = jpx_schedule(day)
+    for r in fire + wait:
+        r["earn"] = earnings(r["code"], idx[r["s"]].date(), idx[r["s"] - 1].date(), day, sched)
+    emb, content = message(wait, fire, n_wait, n_fire, names, idx, day)
+    if a.test:
+        emb["title"] = "【テスト】" + emb["title"]
+    print(content)
+    print(json.dumps(emb, ensure_ascii=False, indent=1))
+    if a.notify == "on":
+        notify.send([emb], "急増→沈静化", "n225", content=content)
+
+
+if __name__ == "__main__":
+    main()
