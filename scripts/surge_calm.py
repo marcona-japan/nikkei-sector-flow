@@ -175,7 +175,7 @@ def parse_jpx(book: bytes) -> dict[str, date]:
         for i in range(min(15, len(df))):
             cells = [re.sub(r"\s", "", str(v)) for v in df.iloc[i]]
             ci = next((j for j, v in enumerate(cells) if "コード" in v), None)
-            di = next((j for j, v in enumerate(cells) if "予定日" in v and len(v) < 40), None)
+            di = next((j for j, v in enumerate(cells) if "予定日" in v), None)
             if ci is not None and di is not None and ci != di:
                 head = (i, ci, di)
                 break
@@ -200,10 +200,14 @@ def jpx_schedule(today: date) -> dict[str, date] | None:
         for l in links:
             b = requests.get(requests.compat.urljoin(page, l), headers=UA, timeout=60)
             b.raise_for_status()
-            for c, d in parse_jpx(b.content).items():
+            got = parse_jpx(b.content)
+            if not got:  # 書式が変わった可能性。中身をログに残す
+                head = pd.read_excel(io.BytesIO(b.content), header=None, dtype=object).head(8)
+                raise ValueError(f"{l.rsplit('/', 1)[-1]} を読み取れません: {head.values.tolist()}")
+            for c, d in got.items():
                 if d >= today and (c not in out or d < out[c]):
                     out[c] = d
-            print(f"JPX決算予定 {l.rsplit('/', 1)[-1]}: 累計{len(out)}銘柄")
+            print(f"JPX決算予定 {l.rsplit('/', 1)[-1]}: 読み取り{len(got)}銘柄・本日以降の累計{len(out)}銘柄")
         return out if links else None
     except Exception as e:  # noqa: BLE001
         print("JPXの決算発表予定日を取得できません:", e)
