@@ -468,6 +468,14 @@ def message(soon, base2, wait, fire, n_wait, n_fire, names, idx, day: date) -> t
     return emb, content[:1900]
 
 
+def plain(emb: dict, content: str) -> str:
+    """カードを使わない普通の文章にする（見出しは ###、注記は小さい文字）"""
+    out = [f"{content}\n## {emb['title']}\n" + "\n".join(f"-# {v}" for v in emb["description"].split("\n") if not v.startswith("**"))]
+    for f in emb["fields"]:
+        out.append(f["value"] if f["name"] == "（続き）" else f"### {f['name']}\n{f['value']}")
+    return "\n\n".join(out + [f"-# {emb['footer']['text']}"])
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--notify", choices=["on", "off"], default="off")
@@ -513,9 +521,10 @@ def main() -> None:
     if a.note:
         content, emb["description"] = f"{a.note}\n{content}"[:1900], f"**{a.note}**\n{emb['description']}"
     print(content)
-    print(json.dumps(emb, ensure_ascii=False, indent=1))
+    text = plain(emb, content)
+    print("\n--- 次の通 ---\n".join(notify.split_text(text)))
     if a.notify == "on":
-        notify.send([emb], "急増→沈静化", "n225", content=content)
+        notify.send_text(text, "急増→沈静化", "n225")
 
 
 if __name__ == "__main__":
