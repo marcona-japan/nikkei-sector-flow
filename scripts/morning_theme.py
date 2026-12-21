@@ -193,7 +193,7 @@ def main() -> None:
         emb["title"] = "【テスト】" + emb["title"]
     print(json.dumps(emb, ensure_ascii=False, indent=1))
     if a.notify == "on":
-        notify.send([emb], "朝のテーマ目安", "market", content=content)
+        notify.send([emb], "朝のテーマ目安", "n225,market", content=content)
 
 
 if __name__ == "__main__":

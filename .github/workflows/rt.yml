@@ -20,6 +20,9 @@ jobs:
       - run: pip install -r requirements.txt
       - env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          DISCORD_WEBHOOK_N225: ${{ secrets.DISCORD_WEBHOOK_N225 }}
+          DISCORD_WEBHOOK_FX: ${{ secrets.DISCORD_WEBHOOK_FX }}
+          DISCORD_WEBHOOK_NEWS: ${{ secrets.DISCORD_WEBHOOK_NEWS }}
           TZ: Asia/Tokyo
         run: python scripts/rt.py --universe n225 --notify ${{ inputs.notify }}
       - run: |

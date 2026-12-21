@@ -276,7 +276,7 @@ def main() -> None:
             print("日経225の地図の作成に失敗:", e)
     print(json.dumps(embeds, ensure_ascii=False, indent=1))
     if a.notify == "on":
-        notify.send(embeds, "ローテーション", "market", content=content)
+        notify.send(embeds, "ローテーション", "n225,market", content=content)
     if a.by == "theme":
         try:
             save_page()
