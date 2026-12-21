@@ -73,6 +73,8 @@ def tasks_for(d: date) -> list[dict]:
         add("market", ["18:15"], ["scripts/market.py", "--notify", "on"], "sync", catch=90, writer=True)
         # テーマローテーション（5日相対・商い急増・相対強さのSMAクロス。銘柄リストは data/themes.json）
         add("rotation", ["16:50"], ["scripts/rotation.py", "--notify", "on"], "sync", catch=60, writer=True)
+        # 急増→沈静化→再点火の銘柄（決算の予定日も確認。JPX・TDnet）
+        add("surge_calm", ["17:05"], ["scripts/surge_calm.py", "--notify", "on"], catch=90)
     if w == 4:
         add("weekly", ["18:30"], ["scripts/weekly.py", "--notify", "on"], catch=120)
     if w <= 5:
