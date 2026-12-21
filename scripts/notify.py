@@ -47,3 +47,34 @@ def send(embeds: list[dict], username: str, kind: str | None = None, content: st
             break
         time.sleep(1)
     return True
+
+
+def send_text(text: str, username: str, kind: str | None = None) -> bool:
+    """カード（左の色の線）なしの普通の文章で送る。1通2000文字の上限を超えたら空行の位置で分ける"""
+    url = webhook(kind)
+    if not url:
+        print("Discord Webhook 未設定のため送信スキップ")
+        return False
+    for part in split_text(text):
+        for _ in range(3):
+            r = requests.post(url, json={"username": username, "content": part}, timeout=30)
+            if r.status_code == 429:  # レート制限
+                time.sleep(float(r.json().get("retry_after", 2)) + 0.5)
+                continue
+            print("Discord:", r.status_code, r.text[:200])
+            r.raise_for_status()
+            break
+        else:
+            raise RuntimeError("Discordのレート制限で送信できませんでした")
+        time.sleep(1)
+    return True
+
+
+def split_text(text: str, limit: int = 1900) -> list[str]:
+    out, cur = [], ""
+    for b in text.split("\n\n"):
+        if cur and len(cur) + len(b) + 2 > limit:
+            out.append(cur)
+            cur = ""
+        cur += ("\n\n" if cur else "") + b
+    return out + [cur]
