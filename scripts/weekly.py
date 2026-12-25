@@ -53,29 +53,62 @@ def safe(fn, label):
         return None
 
 
+def fresh(ymd: str) -> None:
+    """公表が止まった古いファイルを最新として載せない（年末年始の休みを見込んで16日まで許容）"""
+    age = (datetime.now(JST).date() - datetime.strptime(ymd, "%Y%m%d").date()).days
+    if age > 16:
+        raise RuntimeError(f"最新ファイルが古い（{ymd}）")
+
+
 def oku(v_thousand_yen):
     """千円 → 億円表記"""
     v = v_thousand_yen / 1e5
     return f"{v:+,.0f}億円"
 
 
-def investor_type() -> dict:
-    urls = links(f"{JPX}/markets/statistics-equities/investor-type/index.html",
-                 r'href="([^"]+stock_val_1_\d{6}\.xls)"')
-    url = max(urls, key=lambda u: re.search(r"(\d{6})\.xls", u).group(1))
+INVESTORS = {"海外投資家": "海外投資家", "個人": "個人", "信託銀行": "信託銀行（年金）",
+             "事業法人": "事業法人（自社株買い）", "投資信託": "投資信託", "証券会社": "証券会社"}
+
+
+def _investor_file(url) -> dict:
+    """1週分のファイルから、東証プライム・金額の差引（千円）を部門別に返す。
+    列は番号でなく見出しで探す（個人は現金＋信用、海外は法人＋個人を合算）。"""
     x = pd.read_excel(io.BytesIO(get(url).content), header=None)
-    period = next((str(v) for v in x.iloc[:12, 7].tolist() if "～" in str(v)), "")
-    title = next((str(v) for v in x.iloc[:5, 0].tolist() if "週" in str(v)), "")
-    want = {"海外投資家": "海外投資家", "個　人": "個人", "信託銀行": "信託銀行（年金）",
-            "事業法人": "事業法人（自社株買い）", "投資信託": "投資信託", "証券会社": "証券会社"}
+    hdr = next(i for i in range(len(x)) if str(x.iat[i, 0]).startswith("年月週"))
+    top, sub = x.iloc[hdr - 3].ffill(), x.iloc[hdr - 1].ffill()
+    r = next(i for i in range(hdr + 1, len(x)) if "東証プライム" in str(x.iat[i, 1])) + 1
+    if "金額" not in str(x.iat[r, 2]):
+        raise RuntimeError("東証プライムの金額の行が見つかりません")
     out = {}
-    for i in range(len(x) - 1):
-        lab = str(x.iat[i, 0]).strip()
-        if lab in want:
-            cur = next((n(x.iat[j, 10]) for j in (i, i + 1) if n(x.iat[j, 10]) is not None), None)
-            prev = next((n(x.iat[j, 6]) for j in (i, i + 1) if n(x.iat[j, 6]) is not None), None)
-            out[want[lab]] = (cur, prev)
-    return {"period": period, "title": title, "rows": out}
+    for j in range(3, x.shape[1]):
+        if not str(x.iat[hdr, j]).startswith("差引"):
+            continue
+        t = str(top.iat[j])
+        lab = t if t.startswith(("個人", "海外投資家", "証券会社")) else str(sub.iat[j])
+        key = next((v for k, v in INVESTORS.items() if lab.startswith(k)), None)
+        v = n(x.iat[r, j])
+        if key and v is not None:
+            out[key] = out.get(key, 0) + v
+    lost = [v for v in INVESTORS.values() if v not in out]
+    if lost:
+        raise RuntimeError(f"見出しが見つかりません: {lost}")
+    return out
+
+
+def investor_type() -> dict:
+    # 2026年秋に JPX が stock_val_1_*.xls から stock_1_w_開始日_終了日.xlsx に変更
+    pat = r"stock_1_w_(\d{8})_(\d{8})\.xlsx"
+    urls = sorted(set(links(f"{JPX}/markets/statistics-equities/investor-type/index.html",
+                            r'href="([^"]+stock_1_w_\d{8}_\d{8}\.xlsx)"')),
+                  key=lambda u: re.search(pat, u).group(2))
+    if not urls:
+        raise RuntimeError("ファイルのリンクが見つかりません（JPXの形式変更の可能性）")
+    s, e = re.search(pat, urls[-1]).groups()
+    fresh(e)
+    cur = _investor_file(urls[-1])
+    prev = (safe(lambda: _investor_file(urls[-2]), "投資部門別（前週）") if len(urls) > 1 else None) or {}
+    return {"period": f"{s[:4]}/{int(s[4:6])}/{int(s[6:])}～{int(e[4:6])}/{int(e[6:])}",
+            "rows": {v: (cur[v], prev.get(v)) for v in INVESTORS.values()}}
 
 
 def inward() -> dict:
@@ -87,27 +120,24 @@ def inward() -> dict:
 
 
 def margin() -> dict:
-    urls = links(f"{JPX}/markets/statistics-equities/margin/04.html", r'href="([^"]+mtseisan\d{10}\.xls)"')
-    url = max(urls, key=lambda u: re.search(r"(\d{10})\.xls", u).group(1))
-    ymd = re.search(r"mtseisan(\d{8})", url).group(1)
+    # 2026年秋に JPX が mtseisan*.xls から YYYYMMDD_mtcurrent.xlsx に変更
+    urls = links(f"{JPX}/markets/statistics-equities/margin/04.html", r'href="([^"]+/\d{8}_mtcurrent\.xlsx)"')
+    if not urls:
+        raise RuntimeError("ファイルのリンクが見つかりません（JPXの形式変更の可能性）")
+    url = max(urls, key=lambda u: re.search(r"(\d{8})_mtcurrent", u).group(1))
+    ymd = re.search(r"(\d{8})_mtcurrent", url).group(1)
+    fresh(ymd)
     x = pd.read_excel(io.BytesIO(get(url).content), header=None)
-    val = None
-    for i in range(len(x)):
-        if any("二市場" in str(c) for c in x.iloc[i].tolist()[:2]):
-            row = x.iloc[i + 1].tolist()
-            nums = [n(v) for v in row if n(v) is not None]
-            val = nums
-            break
-    ratio = None
-    for i in range(len(x)):
-        cells = [str(v) for v in x.iloc[i].tolist()]
-        if any(c.strip() == "合計" for c in cells):
-            ns = [n(c) for c in cells if n(c) is not None]
-            if ns:
-                ratio = ns[0]
-                break
-    return {"date": f"{ymd[:4]}/{int(ymd[4:6])}/{int(ymd[6:])}", "sell": val[8], "sell_chg": val[9],
-            "buy": val[10], "buy_chg": val[11], "ratio": ratio}
+    c = next(j for i in range(len(x)) for j in range(x.shape[1]) if str(x.iat[i, j]).startswith("二市場"))
+    i = next(i for i in range(len(x)) if str(x.iat[i, 1]).startswith("信用取引残高合計"))
+    if not (str(x.iat[i, 3]).startswith("株数") and str(x.iat[i + 1, 3]).startswith("金額")):
+        raise RuntimeError("信用残の合計行の並びが変わっています")
+    shs = [n(x.iat[i, c + k]) for k in range(4)]       # 売残, 前週比, 買残, 前週比（千株）
+    val = [n(x.iat[i + 1, c + k]) for k in range(4)]   # 同（百万円）
+    if None in shs or None in val:
+        raise RuntimeError("信用残の数値が読み取れません")
+    return {"date": f"{ymd[:4]}/{int(ymd[4:6])}/{int(ymd[6:])}", "sell": val[0], "sell_chg": val[1],
+            "buy": val[2], "buy_chg": val[3], "ratio": shs[2] / shs[0] if shs[0] else None}
 
 
 def arbitrage() -> dict:
@@ -168,6 +198,12 @@ def main() -> None:
              + (f"（前日比 {ar['buy_chg'] / 1e3:+,.1f}百万株）" if ar.get("buy_chg") is not None else "")
              + f"　売りポジション {ar['sell'] / 1e3:,.1f}百万株")
         fields.append({"name": "⚙️ 裁定取引の現物ポジション", "value": v, "inline": False})
+
+    lost = [name for name, d in (("投資部門別売買", it), ("対内証券投資", iw), ("信用取引残高", mg),
+                                 ("裁定取引の現物ポジション", ar)) if not d]
+    if lost and fields:
+        fields.append({"name": "⚠️ 取得失敗", "value": "\n".join(lost) + "\n公表元の形式変更か一時的な不具合です。",
+                       "inline": False})
 
     if not fields:
         print("取得できたデータがありません")
