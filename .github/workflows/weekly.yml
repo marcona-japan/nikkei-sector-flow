@@ -17,7 +17,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: main   # 順番待ちの後でも最新の状態から始める（古い履歴で二重通知しないため）
+          ref: ${{ github.ref }}   # 順番待ちの後でも最新の状態から始める（古い履歴で二重通知しないため）
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -29,4 +29,4 @@ jobs:
           DISCORD_WEBHOOK_FX: ${{ secrets.DISCORD_WEBHOOK_FX }}
           DISCORD_WEBHOOK_NEWS: ${{ secrets.DISCORD_WEBHOOK_NEWS }}
           DISCORD_WEBHOOK_WEEKLY: ${{ secrets.DISCORD_WEBHOOK_WEEKLY }}
-        run: python scripts/weekly.py --notify ${{ inputs.notify || 'on' }}
+        run: python scripts/_probe.py
