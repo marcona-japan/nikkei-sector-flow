@@ -53,6 +53,13 @@ def safe(fn, label):
         return None
 
 
+def fresh(ymd: str) -> None:
+    """公表が止まった古いファイルを最新として載せない（年末年始の休みを見込んで16日まで許容）"""
+    age = (datetime.now(JST).date() - datetime.strptime(ymd, "%Y%m%d").date()).days
+    if age > 16:
+        raise RuntimeError(f"最新ファイルが古い（{ymd}）")
+
+
 def oku(v_thousand_yen):
     """千円 → 億円表記"""
     v = v_thousand_yen / 1e5
@@ -89,7 +96,7 @@ def _investor_file(url) -> dict:
 
 
 def investor_type() -> dict:
-    # 2026年末ごろ JPX が stock_val_1_*.xls から stock_1_w_開始日_終了日.xlsx に変更
+    # 2026年秋に JPX が stock_val_1_*.xls から stock_1_w_開始日_終了日.xlsx に変更
     pat = r"stock_1_w_(\d{8})_(\d{8})\.xlsx"
     urls = sorted(set(links(f"{JPX}/markets/statistics-equities/investor-type/index.html",
                             r'href="([^"]+stock_1_w_\d{8}_\d{8}\.xlsx)"')),
@@ -97,6 +104,7 @@ def investor_type() -> dict:
     if not urls:
         raise RuntimeError("ファイルのリンクが見つかりません（JPXの形式変更の可能性）")
     s, e = re.search(pat, urls[-1]).groups()
+    fresh(e)
     cur = _investor_file(urls[-1])
     prev = (safe(lambda: _investor_file(urls[-2]), "投資部門別（前週）") if len(urls) > 1 else None) or {}
     return {"period": f"{s[:4]}/{int(s[4:6])}/{int(s[6:])}～{int(e[4:6])}/{int(e[6:])}",
@@ -112,12 +120,13 @@ def inward() -> dict:
 
 
 def margin() -> dict:
-    # 2026年末ごろ JPX が mtseisan*.xls から YYYYMMDD_mtcurrent.xlsx に変更
+    # 2026年秋に JPX が mtseisan*.xls から YYYYMMDD_mtcurrent.xlsx に変更
     urls = links(f"{JPX}/markets/statistics-equities/margin/04.html", r'href="([^"]+/\d{8}_mtcurrent\.xlsx)"')
     if not urls:
         raise RuntimeError("ファイルのリンクが見つかりません（JPXの形式変更の可能性）")
     url = max(urls, key=lambda u: re.search(r"(\d{8})_mtcurrent", u).group(1))
     ymd = re.search(r"(\d{8})_mtcurrent", url).group(1)
+    fresh(ymd)
     x = pd.read_excel(io.BytesIO(get(url).content), header=None)
     c = next(j for i in range(len(x)) for j in range(x.shape[1]) if str(x.iat[i, j]).startswith("二市場"))
     i = next(i for i in range(len(x)) if str(x.iat[i, 1]).startswith("信用取引残高合計"))
