@@ -87,6 +87,9 @@ def tasks_for(d: date) -> list[dict]:
         # 朝のテーマ予測（前夜の米国→当日の寄り→引け）。2027年初めは記録だけで通知しない（検証運用）
         add("forecast", ["07:50"], ["scripts/rotation_forecast.py"], "sync", catch=60, writer=True)
         add("forecast_check", ["15:45"], ["scripts/forecast_check.py"], "sync", catch=90, writer=True)
+        # 225エージェント：日経225先物の方向感（朝=日中、夕=夜間）と答え合わせ。記録は data/agent225/
+        add("agent225_am", ["08:35"], ["scripts/agent225.py", "--mode", "am", "--notify", "on"], "sync", catch=20, writer=True)
+        add("agent225_pm", ["16:45"], ["scripts/agent225.py", "--mode", "pm", "--notify", "on"], "sync", catch=60, writer=True)
     if w in (0, 2, 3, 4):
         add("closing", ["21:30"], ["scripts/closing.py", "--notify", "on"], catch=25)
     if w == 1:
