@@ -84,6 +84,9 @@ def tasks_for(d: date) -> list[dict]:
         add("morning_theme", ["07:45"], ["scripts/morning_theme.py", "--notify", "on"], "sync", catch=45, writer=True)
         # 朝のテーマ目安の答え合わせ（Yahooの東証データは約20分遅れのため9:35）
         add("morning_check", ["09:35"], ["scripts/morning_check.py", "--notify", "on"], "sync", catch=60, writer=True)
+        # 朝のテーマ予測（前夜の米国→当日の寄り→引け）。2027年初めは記録だけで通知しない（検証運用）
+        add("forecast", ["07:50"], ["scripts/rotation_forecast.py"], "sync", catch=60, writer=True)
+        add("forecast_check", ["15:45"], ["scripts/forecast_check.py"], "sync", catch=90, writer=True)
     if w in (0, 2, 3, 4):
         add("closing", ["21:30"], ["scripts/closing.py", "--notify", "on"], catch=25)
     if w == 1:
